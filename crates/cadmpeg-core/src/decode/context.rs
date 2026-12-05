@@ -34,6 +34,7 @@ pub struct DecodeContext<'a> {
     pub(super) budget: DecodeBudget,
     pub(super) derived_spaces: Cell<usize>,
     pub(super) companions: Option<&'a dyn super::companion::Companions>,
+    requested_configuration: Option<String>,
 }
 
 impl<'a> DecodeContext<'a> {
