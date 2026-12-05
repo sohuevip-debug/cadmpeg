@@ -57,7 +57,7 @@ fn tree() -> String {
 fn project_as_configuration(text: &str, configuration: &str) -> super::AssemblyProjection {
     let arena = cadmpeg_core::decode::DecodeArena::new();
     let mut cursor = std::io::Cursor::new(text.as_bytes());
-    let policy = cadmpeg_core::decode::DecodePolicy::default();
+    let policy = cadmpeg_core::decode::DecodePolicy::service();
     let (ctx, _) = cadmpeg_core::decode::DecodeContext::read_root_with_configuration(
         &mut cursor,
         &arena,
