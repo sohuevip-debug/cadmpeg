@@ -54,6 +54,26 @@ fn tree() -> String {
     )
 }
 
+fn project_as_configuration(text: &str, configuration: &str) -> super::AssemblyProjection {
+    let arena = cadmpeg_core::decode::DecodeArena::new();
+    let mut cursor = std::io::Cursor::new(text.as_bytes());
+    let policy = cadmpeg_core::decode::DecodePolicy::default();
+    let (ctx, _) = cadmpeg_core::decode::DecodeContext::read_root_with_configuration(
+        &mut cursor,
+        &arena,
+        &policy,
+        cadmpeg_core::decode::DecodeDepth::Design,
+        Some(configuration),
+    )
+    .expect("configuration decode context");
+    super::native_project(text_context(&ctx), text, &[super::test_tree(text)], &BTreeMap::new())
+        .expect("project requested configuration")
+        .into_projection()
+}
+
+fn text_context<'a>(ctx: &'a cadmpeg_core::decode::DecodeContext<'a>) -> &'a cadmpeg_core::decode::DecodeContext<'a> {
+    ctx
+}
 fn ctx() -> cadmpeg_core::decode::DecodeContext<'static> {
     cadmpeg_core::decode::test_support::service_decode_context()
 }
@@ -293,6 +313,24 @@ fn suppressed_virtual_hidden_and_inactive_states_are_reported() {
     assert_eq!(found, expected);
 }
 
+#[test]
+fn a_requested_non_active_configuration_is_projected_instead_of_the_recent_one() {
+    let text = tree();
+    let projection = project_as_configuration(&text, "Default-_flexible1");
+    assert!(placed(&projection, "sldprt:assembly:occurrence#16"));
+    assert!(!placed(&projection, "sldprt:assembly:occurrence#4"));
+    assert_eq!(projection.definitions()[0].id.as_str(), "sldprt:assembly:model#15");
+}
+
+#[test]
+fn an_unknown_requested_configuration_is_reported_without_falling_back() {
+    let text = tree();
+    let projection = project_as_configuration(&text, "Missing");
+    assert!(projection.occurrences().is_empty());
+    assert!(projection.losses().iter().any(|loss| loss.message.contains(
+        "requested SolidWorks configuration `Missing` is not present"
+    )));
+}
 #[test]
 fn a_tree_without_one_active_configuration_transfers_nothing() {
     let text = tree().replace(
