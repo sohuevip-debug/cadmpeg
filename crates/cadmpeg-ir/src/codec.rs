@@ -105,6 +105,9 @@ pub struct DecodeOptions {
     pub depth: DecodeDepth,
     /// Resource limits governing the decode.
     pub policy: DecodePolicy,
+    /// Optional named configuration requested from formats that support it.
+    /// None preserves each format's native active-configuration behavior.
+    pub configuration: Option<String>,
     /// The entries of the completed decode report on which the caller
     /// refuses the decode (§3.3). The default refuses none.
     pub strictness: Strictness,
@@ -959,7 +962,13 @@ impl<C: CodecBackend + ?Sized> Codec for C {
         options: &DecodeOptions,
     ) -> Result<DecodeResult, DecodeFailure> {
         let arena = DecodeArena::new();
-        let (ctx, root) = DecodeContext::read_root(reader, &arena, &options.policy, options.depth)?;
+        let (ctx, root) = DecodeContext::read_root_with_configuration(
+            reader,
+            &arena,
+            &options.policy,
+            options.depth,
+            options.configuration.as_deref(),
+        )?;
         let result = self.decode_with_context(&ctx, root, &options.strictness);
         ctx.finish_session()?;
         result
