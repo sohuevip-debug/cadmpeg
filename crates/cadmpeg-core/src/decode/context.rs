@@ -45,6 +45,7 @@ impl<'a> DecodeContext<'a> {
             budget: DecodeBudget::new(*policy, 0),
             derived_spaces: Cell::new(0),
             companions: None,
+            requested_configuration: None,
         }
     }
 
@@ -72,14 +73,36 @@ impl<'a> DecodeContext<'a> {
         policy: &DecodePolicy,
         depth: DecodeDepth,
     ) -> Result<(Self, View<'a>), CodecError> {
+        Self::read_root_with_configuration(reader, arena, policy, depth, None)
+    }
+
+    /// Reads a root input while requesting a format-specific named configuration.
+    /// Codecs that do not expose configurations ignore this selection.
+    pub fn read_root_with_configuration(
+        reader: &mut dyn ReadSeek,
+        arena: &'a DecodeArena,
+        policy: &DecodePolicy,
+        depth: DecodeDepth,
+        configuration: Option<&str>,
+    ) -> Result<(Self, View<'a>), CodecError> {
         if reader.seek(SeekFrom::End(0)).is_ok() {
             reader.rewind().map_err(CodecError::Io)?;
         }
-        let ctx = Self::new(arena, policy, depth);
+        let mut ctx = Self::new(arena, policy, depth);
+        ctx.requested_configuration = configuration
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let mut buffer = Vec::new();
         ctx.complete_input(reader, &mut buffer)?;
         let bytes = arena.alloc(buffer.into_boxed_slice());
         Ok((ctx, View::over_space(bytes, SpaceId::ROOT)))
+    }
+
+    /// The optional configuration name requested by the caller.
+    #[must_use]
+    pub fn requested_configuration(&self) -> Option<&str> {
+        self.requested_configuration.as_deref()
     }
 
     /// Builds a full-depth context over caller-owned root bytes. The arena still backs any expansions produced during
@@ -131,6 +154,7 @@ impl<'a> DecodeContext<'a> {
             budget: DecodeBudget::new(*policy, length),
             derived_spaces: Cell::new(0),
             companions: None,
+            requested_configuration: None,
         };
         Ok((ctx, View::over_space(bytes, SpaceId::ROOT)))
     }
