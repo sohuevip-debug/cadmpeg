@@ -66,14 +66,11 @@ fn project_as_configuration(text: &str, configuration: &str) -> super::AssemblyP
         Some(configuration),
     )
     .expect("configuration decode context");
-    super::native_project(text_context(&ctx), text, &[super::test_tree(text)], &BTreeMap::new())
+    super::native_project(&ctx, text, &[super::test_tree(text)], &std::collections::BTreeMap::new())
         .expect("project requested configuration")
         .into_projection()
 }
 
-fn text_context<'a>(ctx: &'a cadmpeg_core::decode::DecodeContext<'a>) -> &'a cadmpeg_core::decode::DecodeContext<'a> {
-    ctx
-}
 fn ctx() -> cadmpeg_core::decode::DecodeContext<'static> {
     cadmpeg_core::decode::test_support::service_decode_context()
 }
