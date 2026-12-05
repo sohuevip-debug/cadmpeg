@@ -496,21 +496,36 @@ fn native_project(
         );
     }
 
+    let requested_configuration = ctx.requested_configuration();
     let active = configurations
         .iter()
-        .filter(|node| node.attribute("swMostRecentConfiguration") == Some("YES"))
+        .filter(|node| match requested_configuration {
+            Some(name) => node
+                .attribute("swName")
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name)),
+            None => node.attribute("swMostRecentConfiguration") == Some("YES"),
+        })
         .filter_map(|node| node.attribute("swModelRef"))
         .collect::<Vec<_>>();
     let [root_model] = active.as_slice() else {
+        let reason = match requested_configuration {
+            Some(name) if active.is_empty() => format!(
+                "The requested SolidWorks configuration `{name}` is not present in the component tree."
+            ),
+            Some(name) => format!(
+                "The requested SolidWorks configuration `{name}` resolves to {} model entries; exactly one is required.",
+                active.len()
+            ),
+            None => format!(
+                "The component tree names {} active configurations.",
+                active.len()
+            ),
+        };
         return NativeAssembly::structure_given_up(
             ctx,
             trees,
             Cause::Undecoded,
-            &format!(
-                "The component tree names {} active configurations. No occurrence is \
-                 transferred.",
-                active.len()
-            ),
+            &format!("{reason} No occurrence is transferred."),
         );
     };
     let root_model = *root_model;
