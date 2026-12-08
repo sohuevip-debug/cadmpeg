@@ -187,7 +187,11 @@ fn topology_inventory(ir: &CadIr) -> InventorTopologyInventory {
         let target_id = target("region", &source_id).expect("region ID was inventoried");
         let body_id = target("body", region.body.as_str())
             .ok_or_else(|| format!("Inventor region {source_id} references missing body {}", region.body.as_str()))?;
-        let shell_ids = region.stated_shells().filter_map(|id| target("shell", id.as_str())).collect();
+        let shell_ids = region.stated_shells().map(|id| {
+            target("shell", id.as_str()).ok_or_else(|| format!(
+                "Inventor region {source_id} references missing shell {}", id.as_str()
+            ))
+        }).collect::<Result<Vec<_>, _>>()?;
         inventory.region_records.push(InventorRegionTopologyRecord {
             target_id, source_id, body_id, shell_ids,
             unstated_json: region.unstated.as_ref().map(serde_json::to_string).transpose()
@@ -202,7 +206,10 @@ fn topology_inventory(ir: &CadIr) -> InventorTopologyInventory {
         let region_id = target("region", shell.region.as_str())
             .ok_or_else(|| format!("Inventor shell {source_id} references missing region {}", shell.region.as_str()))?;
         let face_ids = ir.geometry.faces.iter().filter(|face| face.shell == shell.id)
-            .filter_map(|face| target("face", face.id.as_str())).collect();
+            .map(|face| target("face", face.id.as_str()).ok_or_else(|| format!(
+                "Inventor shell {source_id} has face {} without a topology ID mapping", face.id.as_str()
+            )))
+            .collect::<Result<Vec<_>, _>>()?;
         inventory.shell_records.push(InventorShellTopologyRecord {
             target_id, source_id, region_id, face_ids,
             members_json: serde_json::to_string(&shell.members)
@@ -218,7 +225,11 @@ fn topology_inventory(ir: &CadIr) -> InventorTopologyInventory {
         let target_id = target("face", &source_id).expect("face ID was inventoried");
         let shell_id = target("shell", face.shell.as_str())
             .ok_or_else(|| format!("Inventor face {source_id} references missing shell {}", face.shell.as_str()))?;
-        let loop_ids = face.loops.stated().filter_map(|id| target("loop", id.as_str())).collect();
+        let loop_ids = face.loops.stated().map(|id| {
+            target("loop", id.as_str()).ok_or_else(|| format!(
+                "Inventor face {source_id} references missing loop {}", id.as_str()
+            ))
+        }).collect::<Result<Vec<_>, _>>()?;
         inventory.face_records.push(InventorFaceTopologyRecord {
             target_id, source_id, shell_id, surface_source_id: face.surface.as_str().to_owned(),
             loop_ids, sense: format!("{:?}", face.sense), name: face.name.clone(),
