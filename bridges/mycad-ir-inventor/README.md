@@ -5,10 +5,12 @@ and the parser-neutral Inventor DTO in `sohuevip-debug/cad-IR`.
 
 ## API
 
-`convert_decoded` is the preferred entry point: it accepts the complete codec `Decoded` result and carries its `SourceFidelity`, decode losses and notes. `convert_cadir` is also available when a caller already has the document and supplies fidelity/diagnostics separately. Both accept the parser's completed `cadmpeg_ir::document::CadIr`
-and returns `mycad_ir::inventor::InventorNormalizedDocument`. It accepts the
-MYcad source format (`InventorIpt` or `InventorIam`), source metadata, an
-optional serialized source-fidelity sidecar, and parser diagnostics.
+`convert_decoded` is the preferred entry point: it accepts the complete codec
+`Decoded` result and carries its `SourceFidelity`, decode losses and notes.
+`convert_cadir` is also available when a caller already has the document and
+supplies fidelity/diagnostics separately. Both return
+`mycad_ir::inventor::InventorNormalizedDocument`; callers provide the MYcad
+source format (`InventorIpt` or `InventorIam`) and source file metadata.
 
 ## Mapped in this first pass
 
