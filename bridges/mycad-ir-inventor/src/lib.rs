@@ -2,6 +2,7 @@
 //! parser-neutral Inventor DTO. Neither parser-specific types nor dependencies
 //! cross into the MYcad IR crate.
 
+use cadmpeg_ir::codec::Decoded;
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::products::{ProductDefinitionKind, Storage};
 use cadmpeg_ir::transform::Transform as ParserTransform;
@@ -11,6 +12,29 @@ use mycad_ir::inventor::{
 };
 use mycad_ir::{SourceFormat, Transform, UnitSystem};
 
+/// Convert the codec's complete decode result, including its source-fidelity
+/// sidecar, transfer losses and informational notes.
+pub fn convert_decoded(
+    decoded: &Decoded,
+    format: SourceFormat,
+    file_name: impl Into<String>,
+    source_path: Option<String>,
+    source_version: Option<String>,
+) -> Result<InventorNormalizedDocument, String> {
+    let fidelity = serde_json::to_string(&decoded.source_fidelity)
+        .map_err(|error| format!("serialize Inventor source-fidelity sidecar: {error}"))?;
+    let mut diagnostics = decoded.body.notes.clone();
+    diagnostics.extend(decoded.body.losses.iter().map(|loss| format!("decode loss: {loss:?}")));
+    convert_cadir(
+        &decoded.ir,
+        format,
+        file_name,
+        source_path,
+        source_version,
+        Some(fidelity),
+        diagnostics,
+    )
+}
 /// Convert a completed Inventor parser document into the parser-neutral MYcad
 /// DTO. source_fidelity_json should be serialized from the codec's fidelity
 /// sidecar when the caller has one; no parser type is exposed by this API.
