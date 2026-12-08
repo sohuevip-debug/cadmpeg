@@ -20,9 +20,10 @@ source format (`InventorIpt` or `InventorIam`) and source file metadata.
   metadata, name, placement, visibility, and suppression.
 - Transform convention: parser affine rows are transposed into MYcad's
   column-major 4x4 convention. Millimetre translations are not rescaled.
-- The full geometry, model and design arenas, complete serialized CadIr
-  document (including native namespaces), and optional fidelity sidecar are
-  retained as native JSON payloads so unsupported data is not discarded.
+- The complete serialized CadIr document (geometry, model, design and native
+  namespaces together) and optional fidelity sidecar are retained once as
+  native JSON payloads; arenas are not redundantly serialized into separate
+  duplicate snapshots.
 
 ## Deliberate limitations
 
