@@ -49,3 +49,10 @@ of this integration work.
 ## B-Rep topology inventory
 
 `convert_cadir` now enumerates the parser's source IDs and counts for bodies, regions, shells, faces, loops, coedges, edges, vertices, points, surfaces, curves, and pcurves. The parser-native identities are transferred to `InventorTopologyInventory`; no MYcad topology IDs are fabricated. This is an inventory/provenance milestone only. Native `BRepTopology` conversion, geometry-carrier conversion, and source-to-target relationship validation remain pending.
+
+
+## Inventor topology ID and incidence stage
+
+The bridge now builds one deterministic document-local ID map across all source arenas (body, region, shell, face, loop, coedge, edge, vertex, point, surface, curve, pcurve). Each mapping entry retains the arena kind and parser source ID alongside its target numeric ID.
+
+Typed records currently map Body → Region → Shell → Face ownership and references, including ordered shell references and partial-state metadata, face surface source IDs, and loop references. The bridge rejects missing body/region/shell/face/loop mappings rather than silently dropping topology links. This is a typed intermediate DTO; it is not yet a populated MYcad BRepTopology. Next: Loop → Coedge → Edge → Vertex incidence, followed by geometry carriers and p-curves.
