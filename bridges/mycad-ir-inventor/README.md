@@ -5,7 +5,7 @@ and the parser-neutral Inventor DTO in `sohuevip-debug/cad-IR`.
 
 ## API
 
-`convert_cadir` accepts the parser's completed `cadmpeg_ir::document::CadIr`
+`convert_decoded` is the preferred entry point: it accepts the complete codec `Decoded` result and carries its `SourceFidelity`, decode losses and notes. `convert_cadir` is also available when a caller already has the document and supplies fidelity/diagnostics separately. Both accept the parser's completed `cadmpeg_ir::document::CadIr`
 and returns `mycad_ir::inventor::InventorNormalizedDocument`. It accepts the
 MYcad source format (`InventorIpt` or `InventorIam`), source metadata, an
 optional serialized source-fidelity sidecar, and parser diagnostics.
@@ -18,8 +18,9 @@ optional serialized source-fidelity sidecar, and parser diagnostics.
   metadata, name, placement, visibility, and suppression.
 - Transform convention: parser affine rows are transposed into MYcad's
   column-major 4x4 convention. Millimetre translations are not rescaled.
-- The full geometry, model, design, native and optional fidelity snapshots
-  are retained as native JSON payloads so unsupported data is not discarded.
+- The full geometry, model and design arenas, complete serialized CadIr
+  document (including native namespaces), and optional fidelity sidecar are
+  retained as native JSON payloads so unsupported data is not discarded.
 
 ## Deliberate limitations
 
