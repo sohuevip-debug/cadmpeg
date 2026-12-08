@@ -109,12 +109,6 @@ pub fn convert_cadir(
         length_unit: UnitSystem::Millimeter,
         definitions,
         occurrences,
-        geometry_snapshot_json: Some(serde_json::to_string(&ir.geometry)
-            .map_err(|error| format!("serialize Inventor geometry arenas: {error}"))?),
-        model_snapshot_json: Some(serde_json::to_string(&ir.model)
-            .map_err(|error| format!("serialize Inventor model arenas: {error}"))?),
-        design_snapshot_json: Some(serde_json::to_string(&ir.design)
-            .map_err(|error| format!("serialize Inventor design arenas: {error}"))?),
         parser_cadir_snapshot_json: Some(serde_json::to_string(ir)
             .map_err(|error| format!("serialize complete Inventor CadIr snapshot: {error}"))?),
         source_fidelity_json,
@@ -165,9 +159,6 @@ mod tests {
             Vec::new(),
         ).unwrap();
         assert_eq!(normalized.length_unit, UnitSystem::Millimeter);
-        assert!(normalized.geometry_snapshot_json.is_some());
-        assert!(normalized.model_snapshot_json.is_some());
-        assert!(normalized.design_snapshot_json.is_some());
         assert!(normalized.parser_cadir_snapshot_json.is_some());
     }
     #[test]
