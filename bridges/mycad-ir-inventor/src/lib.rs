@@ -8,7 +8,8 @@ use cadmpeg_ir::products::{ProductDefinitionKind, Storage};
 use cadmpeg_ir::transform::Transform as ParserTransform;
 use mycad_ir::inventor::{
     InventorDefinitionKind, InventorDefinitionRecord, InventorNormalizedDocument,
-    InventorOccurrenceRecord, InventorStorageKind,
+    InventorOccurrenceRecord, InventorStorageKind, InventorTopologyIdentity,
+    InventorTopologyInventory,
 };
 use mycad_ir::{SourceFormat, Transform, UnitSystem};
 
@@ -98,6 +99,8 @@ pub fn convert_cadir(
         });
     }
 
+    let topology_inventory = topology_inventory(ir);
+
     Ok(InventorNormalizedDocument {
         format,
         file_name: file_name.into(),
@@ -109,11 +112,52 @@ pub fn convert_cadir(
         length_unit: UnitSystem::Millimeter,
         definitions,
         occurrences,
+        topology_inventory,
         parser_cadir_snapshot_json: Some(serde_json::to_string(ir)
             .map_err(|error| format!("serialize complete Inventor CadIr snapshot: {error}"))?),
         source_fidelity_json,
         parser_diagnostics,
     })
+}
+
+/// Enumerate source identities in the B-Rep and geometry-carrier arenas.
+/// This is an inventory, not a conversion into MYcad topology IDs.
+fn topology_inventory(ir: &CadIr) -> InventorTopologyInventory {
+    let mut inventory = InventorTopologyInventory::default();
+    inventory.bodies = ir.geometry.bodies.len();
+    inventory.regions = ir.geometry.regions.len();
+    inventory.shells = ir.geometry.shells.len();
+    inventory.faces = ir.geometry.faces.len();
+    inventory.loops = ir.geometry.loops.len();
+    inventory.coedges = ir.geometry.coedges.len();
+    inventory.edges = ir.geometry.edges.len();
+    inventory.vertices = ir.geometry.vertices.len();
+    inventory.points = ir.geometry.points.len();
+    inventory.surfaces = ir.geometry.surfaces.len();
+    inventory.curves = ir.geometry.curves.len();
+    inventory.pcurves = ir.geometry.pcurves.len();
+    macro_rules! collect_ids {
+        ($kind:literal, $arena:expr) => {
+            for item in &$arena {
+                inventory.identities.push(InventorTopologyIdentity {
+                    kind: $kind.to_owned(), source_id: item.id.as_str().to_owned(),
+                });
+            }
+        };
+    }
+    collect_ids!("body", ir.geometry.bodies);
+    collect_ids!("region", ir.geometry.regions);
+    collect_ids!("shell", ir.geometry.shells);
+    collect_ids!("face", ir.geometry.faces);
+    collect_ids!("loop", ir.geometry.loops);
+    collect_ids!("coedge", ir.geometry.coedges);
+    collect_ids!("edge", ir.geometry.edges);
+    collect_ids!("vertex", ir.geometry.vertices);
+    collect_ids!("point", ir.geometry.points);
+    collect_ids!("surface", ir.geometry.surfaces);
+    collect_ids!("curve", ir.geometry.curves);
+    collect_ids!("pcurve", ir.geometry.pcurves);
+    inventory
 }
 
 fn parser_transform_to_mycad(transform: ParserTransform) -> Transform {
