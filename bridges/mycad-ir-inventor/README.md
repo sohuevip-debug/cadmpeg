@@ -44,3 +44,8 @@ source format (`InventorIpt` or `InventorIam`) and source file metadata.
 Unit tests cover row/column transform conversion and format rejection.
 Tests have been added but not run. No build or test command was run as part
 of this integration work.
+
+
+## B-Rep topology inventory
+
+`convert_cadir` now enumerates the parser's source IDs and counts for bodies, regions, shells, faces, loops, coedges, edges, vertices, points, surfaces, curves, and pcurves. The parser-native identities are transferred to `InventorTopologyInventory`; no MYcad topology IDs are fabricated. This is an inventory/provenance milestone only. Native `BRepTopology` conversion, geometry-carrier conversion, and source-to-target relationship validation remain pending.
