@@ -9,7 +9,8 @@ use cadmpeg_ir::transform::Transform as ParserTransform;
 use mycad_ir::inventor::{
     InventorDefinitionKind, InventorDefinitionRecord, InventorNormalizedDocument,
     InventorOccurrenceRecord, InventorStorageKind, InventorTopologyIdentity,
-    InventorTopologyInventory,
+    InventorTopologyInventory, InventorBodyTopologyRecord, InventorRegionTopologyRecord,
+    InventorShellTopologyRecord, InventorFaceTopologyRecord,
 };
 use mycad_ir::{SourceFormat, Transform, UnitSystem};
 
@@ -136,11 +137,17 @@ fn topology_inventory(ir: &CadIr) -> InventorTopologyInventory {
     inventory.surfaces = ir.geometry.surfaces.len();
     inventory.curves = ir.geometry.curves.len();
     inventory.pcurves = ir.geometry.pcurves.len();
+    let mut next_id = 1_u64;
+    let mut target_by_source = std::collections::BTreeMap::<(String, String), u64>::new();
     macro_rules! collect_ids {
         ($kind:literal, $arena:expr) => {
             for item in &$arena {
+                let target_id = next_id;
+                next_id += 1;
+                let source_id = item.id.as_str().to_owned();
+                target_by_source.insert(($kind.to_owned(), source_id.clone()), target_id);
                 inventory.identities.push(InventorTopologyIdentity {
-                    kind: $kind.to_owned(), source_id: item.id.as_str().to_owned(),
+                    target_id, kind: $kind.to_owned(), source_id,
                 });
             }
         };
@@ -157,6 +164,69 @@ fn topology_inventory(ir: &CadIr) -> InventorTopologyInventory {
     collect_ids!("surface", ir.geometry.surfaces);
     collect_ids!("curve", ir.geometry.curves);
     collect_ids!("pcurve", ir.geometry.pcurves);
+
+    let target = |kind: &str, source_id: &str| {
+        target_by_source.get(&(kind.to_owned(), source_id.to_owned())).copied()
+    };
+    for body in &ir.geometry.bodies {
+        let source_id = body.id.as_str().to_owned();
+        let target_id = target("body", &source_id).expect("body ID was inventoried");
+        let region_ids = ir.geometry.regions.iter().filter(|region| region.body == body.id)
+            .filter_map(|region| target("region", region.id.as_str())).collect();
+        inventory.body_records.push(InventorBodyTopologyRecord {
+            target_id, source_id, kind: format!("{:?}", body.kind),
+            name: body.name.clone(), visible: body.visible, region_ids,
+            transform_json: body.transform.as_ref().map(serde_json::to_string).transpose()
+                .map_err(|error| format!("serialize Inventor body transform: {error}"))?,
+            native_payload_json: Some(serde_json::to_string(body)
+                .map_err(|error| format!("serialize Inventor body topology: {error}"))?),
+        });
+    }
+    for region in &ir.geometry.regions {
+        let source_id = region.id.as_str().to_owned();
+        let target_id = target("region", &source_id).expect("region ID was inventoried");
+        let body_id = target("body", region.body.as_str())
+            .ok_or_else(|| format!("Inventor region {source_id} references missing body {}", region.body.as_str()))?;
+        let shell_ids = region.stated_shells().filter_map(|id| target("shell", id.as_str())).collect();
+        inventory.region_records.push(InventorRegionTopologyRecord {
+            target_id, source_id, body_id, shell_ids,
+            unstated_json: region.unstated.as_ref().map(serde_json::to_string).transpose()
+                .map_err(|error| format!("serialize Inventor region completeness: {error}"))?,
+            native_payload_json: Some(serde_json::to_string(region)
+                .map_err(|error| format!("serialize Inventor region topology: {error}"))?),
+        });
+    }
+    for shell in &ir.geometry.shells {
+        let source_id = shell.id.as_str().to_owned();
+        let target_id = target("shell", &source_id).expect("shell ID was inventoried");
+        let region_id = target("region", shell.region.as_str())
+            .ok_or_else(|| format!("Inventor shell {source_id} references missing region {}", shell.region.as_str()))?;
+        let face_ids = ir.geometry.faces.iter().filter(|face| face.shell == shell.id)
+            .filter_map(|face| target("face", face.id.as_str())).collect();
+        inventory.shell_records.push(InventorShellTopologyRecord {
+            target_id, source_id, region_id, face_ids,
+            members_json: serde_json::to_string(&shell.members)
+                .map_err(|error| format!("serialize Inventor shell members: {error}"))?,
+            unstated_json: shell.unstated.map(|value| serde_json::to_string(&value))
+                .transpose().map_err(|error| format!("serialize Inventor shell completeness: {error}"))?,
+            native_payload_json: Some(serde_json::to_string(shell)
+                .map_err(|error| format!("serialize Inventor shell topology: {error}"))?),
+        });
+    }
+    for face in &ir.geometry.faces {
+        let source_id = face.id.as_str().to_owned();
+        let target_id = target("face", &source_id).expect("face ID was inventoried");
+        let shell_id = target("shell", face.shell.as_str())
+            .ok_or_else(|| format!("Inventor face {source_id} references missing shell {}", face.shell.as_str()))?;
+        let loop_ids = face.loops.stated().filter_map(|id| target("loop", id.as_str())).collect();
+        inventory.face_records.push(InventorFaceTopologyRecord {
+            target_id, source_id, shell_id, surface_source_id: face.surface.as_str().to_owned(),
+            loop_ids, sense: format!("{:?}", face.sense), name: face.name.clone(),
+            tolerance_mm: face.tolerance.map(|value| value.get()),
+            native_payload_json: Some(serde_json::to_string(face)
+                .map_err(|error| format!("serialize Inventor face topology: {error}"))?),
+        });
+    }
     inventory
 }
 
