@@ -153,6 +153,24 @@ mod tests {
     }
 
     #[test]
+    fn empty_cadir_still_produces_a_complete_snapshot_dto() {
+        let ir = CadIr::empty();
+        let normalized = convert_cadir(
+            &ir,
+            SourceFormat::InventorIpt,
+            "empty.ipt",
+            None,
+            None,
+            None,
+            Vec::new(),
+        ).unwrap();
+        assert_eq!(normalized.length_unit, UnitSystem::Millimeter);
+        assert!(normalized.geometry_snapshot_json.is_some());
+        assert!(normalized.model_snapshot_json.is_some());
+        assert!(normalized.design_snapshot_json.is_some());
+        assert!(normalized.parser_cadir_snapshot_json.is_some());
+    }
+    #[test]
     fn rejects_non_inventor_source_format() {
         let ir = CadIr::empty();
         assert!(convert_cadir(
