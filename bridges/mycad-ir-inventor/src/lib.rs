@@ -91,8 +91,8 @@ pub fn convert_cadir(
             .map_err(|error| format!("serialize Inventor model arenas: {error}"))?),
         design_snapshot_json: Some(serde_json::to_string(&ir.design)
             .map_err(|error| format!("serialize Inventor design arenas: {error}"))?),
-        native_snapshot_json: Some(serde_json::to_string(&ir.native)
-            .map_err(|error| format!("serialize Inventor native namespaces: {error}"))?),
+        parser_cadir_snapshot_json: Some(serde_json::to_string(ir)
+            .map_err(|error| format!("serialize complete Inventor CadIr snapshot: {error}"))?),
         source_fidelity_json,
         parser_diagnostics,
     })
