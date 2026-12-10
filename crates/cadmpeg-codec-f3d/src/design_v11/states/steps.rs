@@ -16,7 +16,7 @@ use cadmpeg_ir::unknown::UnknownRecord;
 
 use crate::decode::geometry_admission::Note;
 use crate::history::stored_states::patch::{Candidates, DirtyArenas};
-use crate::history::stored_states::{Sink, StateRecords, Want};
+use crate::history::stored_states::{Revisions, Sink, Slots, StateRecords, Want};
 
 /// What the evaluations use of one state of a history.
 #[derive(Default)]
@@ -66,6 +66,9 @@ enum Held {
     Empty,
     Head,
     State(Box<StateRecords>),
+    /// The records of a state with this sequence number, which the walk
+    /// took to build the records of the next target from them.
+    Released(u64),
 }
 
 /// Steps one history along `targets` as the walk hands it the head and
@@ -85,7 +88,7 @@ pub(super) struct Stepper<'c> {
     names: &'c HashSet<&'c str>,
     /// The number of later targets that each wanted state is.
     uses: BTreeMap<Want, usize>,
-    revisions: BTreeMap<i64, HashMap<i64, i64>>,
+    revisions: BTreeMap<i64, Revisions>,
     revision_work: std::rc::Rc<cadmpeg_core::decode::WorkBudget>,
     head_records: Topology,
     /// The sequence number of the head's records.
@@ -102,11 +105,16 @@ pub(super) struct Stepper<'c> {
     pending: BTreeMap<Want, Result<StateRecords, String>>,
     first: Target,
     changes: Vec<Change>,
+    /// The records of the released target, for the step over all records.
+    #[cfg(test)]
+    released: Option<Topology>,
 }
 
 impl Sink for Stepper<'_> {
-    fn revisions(&mut self, state: i64, revisions: HashMap<i64, i64>) {
-        self.revisions.insert(state, revisions);
+    fn revisions(&mut self, state: i64, revisions: Revisions) {
+        if !matches!(self.changes.last(), Some(Change::Failed(_))) {
+            self.revisions.insert(state, revisions);
+        }
     }
 
     fn head(&mut self, records: Topology, sequence: u64) {
@@ -129,6 +137,47 @@ impl Sink for Stepper<'_> {
         if self.uses.contains_key(want) {
             self.pending.insert(want.clone(), records);
             self.advance();
+        }
+    }
+
+    /// Releases the records of the target that the last step reaches,
+    /// where `want` is the next target and no later target is that state.
+    fn release(&mut self, want: &Want) -> Option<StateRecords> {
+        if matches!(self.changes.last(), Some(Change::Failed(_)))
+            || self.targets.first().and_then(Option::as_ref) == Some(want)
+            || self
+                .targets
+                .get(self.changes.len() + 1)
+                .and_then(Option::as_ref)
+                != Some(want)
+        {
+            return None;
+        }
+        let (Some(previous), Held::State(state)) = &self.previous else {
+            return None;
+        };
+        if self.uses.get(previous).is_some_and(|uses| *uses > 0) {
+            return None;
+        }
+        let sequence = state.sequence;
+        let Held::State(state) = std::mem::replace(&mut self.previous.1, Held::Released(sequence))
+        else {
+            return None;
+        };
+        #[cfg(test)]
+        {
+            self.released = Some(state.records.clone());
+        }
+        Some(*state)
+    }
+
+    fn restore(&mut self, records: StateRecords) {
+        if matches!(self.previous.1, Held::Released(sequence) if sequence == records.sequence) {
+            self.previous.1 = Held::State(Box::new(records));
+            #[cfg(test)]
+            {
+                self.released = None;
+            }
         }
     }
 }
@@ -168,6 +217,8 @@ impl<'c> Stepper<'c> {
             pending: BTreeMap::new(),
             first: Target::default(),
             changes: Vec::new(),
+            #[cfg(test)]
+            released: None,
         }
     }
 
@@ -211,7 +262,7 @@ impl<'c> Stepper<'c> {
                 return;
             }
             let target = target.clone();
-            let next = match &target {
+            let mut next = match &target {
                 None => Held::Empty,
                 Some(want) if self.targets.first().and_then(Option::as_ref) == Some(want) => {
                     if self.unnamed {
@@ -234,6 +285,27 @@ impl<'c> Stepper<'c> {
                     Some(Ok(records)) => Held::State(Box::new(records)),
                 },
             };
+            let prior = match (&self.previous.1, &mut next) {
+                (Held::Released(sequence), Held::State(state)) => {
+                    match (state.prior.take(), &mut state.dirty) {
+                        (Some(prior), Some(dirty)) if dirty.prior == *sequence => {
+                            rebase(&mut dirty.arenas, &prior);
+                            Some(prior)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if matches!(self.previous.1, Held::Released(_)) && prior.is_none() {
+                self.changes.push(Change::Failed(
+                    "the records of the state stepped from are not held".to_owned(),
+                ));
+                return;
+            }
+            let before = prior
+                .as_ref()
+                .unwrap_or_else(|| self.records(&self.previous.1));
             let mut delta = StateDelta::default();
             let dirty = self.dirty(&self.previous.1, &next);
             let revisions = RevisionDiff::between(
@@ -252,7 +324,7 @@ impl<'c> Stepper<'c> {
                 .map_err(Clone::clone)
                 .and_then(|revisions| {
                     step_with_revisions(
-                        self.records(&self.previous.1),
+                        before,
                         self.records(&next),
                         Geometry {
                             head: &self.head_records,
@@ -272,7 +344,10 @@ impl<'c> Stepper<'c> {
                     .map_err(Clone::clone)
                     .and_then(|revisions| {
                         step_with_revisions(
-                            self.records(&self.previous.1),
+                            self.released
+                                .as_ref()
+                                .filter(|_| prior.is_some())
+                                .unwrap_or_else(|| self.records(&self.previous.1)),
                             self.records(&next),
                             Geometry {
                                 head: &self.head_records,
@@ -340,6 +415,7 @@ impl<'c> Stepper<'c> {
             Held::Empty => None,
             Held::Head => Some(self.head_sequence),
             Held::State(state) => Some(state.sequence),
+            Held::Released(sequence) => Some(*sequence),
         }
     }
 
@@ -372,7 +448,7 @@ impl<'c> Stepper<'c> {
 
     fn records<'h>(&'h self, held: &'h Held) -> &'h Topology {
         match held {
-            Held::Empty => &self.empty,
+            Held::Empty | Held::Released(_) => &self.empty,
             Held::Head => &self.head_records,
             Held::State(state) => &state.records,
         }
@@ -506,7 +582,7 @@ fn at<'r, R>(arena: &'r [R], at: Option<&[usize]>) -> Vec<&'r R> {
 fn revised<'p, R: ArenaRecord>(
     arena: &[R],
     candidates: &'p [usize],
-    changed: &HashSet<i64>,
+    changed: &Slots,
 ) -> Cow<'p, [usize]> {
     if changed.is_empty() {
         return Cow::Borrowed(candidates);
@@ -524,6 +600,18 @@ fn revised<'p, R: ArenaRecord>(
     Cow::Owned(positions)
 }
 
+/// Sets the candidates `there` of `arenas` to each record of `prior`, the
+/// records of the state stepped from that the state stepped into does not
+/// take.
+fn rebase(arenas: &mut DirtyArenas, prior: &Topology) {
+    macro_rules! rebase {
+        ($($field:ident $arm:ident),*) => {$(
+            arenas.$field.there = (0..prior.$field.len()).collect();
+        )*};
+    }
+    topology_arenas!(rebase);
+}
+
 /// The candidate positions of the states stepped from and into.
 fn sides(candidates: &Candidates, after_here: bool) -> (&[usize], &[usize]) {
     if after_here {
@@ -538,7 +626,9 @@ fn sides(candidates: &Candidates, after_here: bool) -> (&[usize], &[usize]) {
 /// and the removal of each record of `before` that `after` does not hold. A
 /// record that the blob's head holds as it is takes the current geometry's
 /// version. Where `dirty` names the records that may differ, only those and
-/// the records of the slots whose revision changed are compared. The error names a procedural construction of the change whose
+/// the records of `after` whose slot revision changed are compared: a record
+/// of `before` that is no candidate has an equal record with its id in
+/// `after`. The error names a procedural construction of the change whose
 /// owner `after` does not state.
 pub(super) fn step_with_revisions(
     before: &Topology,
@@ -556,7 +646,7 @@ pub(super) fn step_with_revisions(
                 Some(dirty) => {
                     let (from, into) = sides(&dirty.arenas.$field, dirty.after_here);
                     (
-                        Some(revised(&before.$field, from, &revisions.changed)),
+                        Some(Cow::Borrowed(from)),
                         Some(revised(&after.$field, into, &revisions.changed)),
                     )
                 }
@@ -718,15 +808,15 @@ fn owners_of<'t, P: ArenaRecord, R: ArenaRecord>(
 
 #[derive(Default)]
 pub(super) struct RevisionDiff {
-    changed: HashSet<i64>,
-    historical: HashSet<i64>,
+    changed: Slots,
+    historical: Slots,
 }
 
 impl RevisionDiff {
     pub(super) fn between(
-        before: Option<&HashMap<i64, i64>>,
-        after: Option<&HashMap<i64, i64>>,
-        head: Option<&HashMap<i64, i64>>,
+        before: Option<&Revisions>,
+        after: Option<&Revisions>,
+        head: Option<&Revisions>,
         budget: &cadmpeg_core::decode::WorkBudget,
     ) -> Result<Self, String> {
         let Some(after) = after else {
@@ -735,20 +825,15 @@ impl RevisionDiff {
         if !budget.charge_by(after.len()) {
             return Err("the state revision comparison work bound is reached".to_owned());
         }
-        let mut diff = Self::default();
-        for (&slot, revision) in after {
-            if before.and_then(|table| table.get(&slot)) != Some(revision) {
-                diff.changed.insert(slot);
-            }
-            if head.and_then(|table| table.get(&slot)) != Some(revision) {
-                diff.historical.insert(slot);
-            }
-        }
-        Ok(diff)
+        let (changed, historical) = after.changes(before, head);
+        Ok(Self {
+            changed,
+            historical,
+        })
     }
 
-    fn contains(slots: &HashSet<i64>, id: &str) -> bool {
-        crate::history::body_closures::stable_ref(id).is_some_and(|slot| slots.contains(&slot))
+    fn contains(slots: &Slots, id: &str) -> bool {
+        crate::history::body_closures::stable_ref(id).is_some_and(|slot| slots.contains(slot))
     }
 }
 
