@@ -319,9 +319,11 @@ mod layers;
 mod losses;
 mod patches;
 mod physics;
+mod placed_trims;
 mod scene;
 mod subsets;
 mod textures;
+mod torus_bands;
 mod usdc;
 
 /// The writer meshes a body with no tessellation in the encode session, so a

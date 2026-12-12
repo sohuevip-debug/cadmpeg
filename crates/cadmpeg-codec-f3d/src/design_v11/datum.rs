@@ -135,6 +135,41 @@ fn plane_offset(source: &Source<'_>) -> Option<Result<ScalarDimension, &'static 
     })())
 }
 
+fn offset_parent_witness(
+    plane: &PlaneValue,
+    distance: f64,
+) -> Option<cadmpeg_ir::design::selection::Witness> {
+    use cadmpeg_ir::geometry::{analytic::PlaneSurface, InlineSurface};
+    use cadmpeg_ir::math::Vector3;
+    let normal = Vector3::from(plane.normal);
+    let origin = plane.origin.get().translated(normal, -distance);
+    let surface = PlaneSurface::try_new(origin, normal, Vector3::from(plane.x_axis)).ok()?;
+    Some(cadmpeg_ir::design::selection::Witness {
+        surface: Some(InlineSurface::Plane(surface)),
+        ..Default::default()
+    })
+}
+
+fn offset_parent(source: &mut Source<'_>, distance: &ScalarDimension) -> Option<OrderedSelection> {
+    use cadmpeg_ir::design::selection::PickTarget;
+    let ScalarDimension::Length(Dimension::Parameter(id)) = distance else {
+        return None;
+    };
+    let value = source
+        .held("AlongDistance")
+        .into_iter()
+        .find(|parameter| parameter.id == *id)
+        .and_then(evaluated)?;
+    let witness = offset_parent_witness(&work_plane(source.scope)?, value)?;
+    let mut pick = selections::picked(PickTarget::Native { within: None });
+    pick.witness = Some(witness);
+    source.mark(
+        "value.element.value.inputs.0.reference.value.picks.value.0.witness",
+        cadmpeg_ir::Exactness::Inferred,
+    );
+    Some(source.selection(vec![pick], "the parent plane"))
+}
+
 /// The evaluated number of `parameter`.
 fn evaluated(parameter: &cadmpeg_ir::design::parameter::DesignParameter) -> Option<f64> {
     match parameter.value {
@@ -675,6 +710,130 @@ fn angle_rule(source: &mut Source<'_>) -> Option<Result<RuleReading, &'static st
     Some(Ok((ANGLE_REF_TYPE, inputs, unchecked)))
 }
 
+/// Placement `refType` of a plane normal to a path at a fraction of its
+/// length.
+const PATH_REF_TYPE: u32 = 13;
+
+/// The path input and the `PathDistance` parameter of a work plane whose
+/// placement has `refType` 13: the placement in its checked solved form with
+/// null origin, X-axis, and Z-axis references, plane-reference and
+/// edge-reference count zero, and one value that names the `PathDistance`
+/// owner, a scope frame with no reference record, a reference table of that
+/// owner, the placement, one input, and one `ExtraOffset` owner, a
+/// dimensionless `PathDistance` parameter with an evaluated value from 0 to
+/// 1, the input with one registered type, the recipe-selection type, every
+/// `ExtraOffset` parameter an evaluated zero, and a placement `extraOffset`
+/// that is absent, null, or names that owner as the owner of an
+/// `ExtraOffset` length parameter. `None` for another `refType` or no unique placement;
+/// otherwise why the input is not read.
+fn path_rule_inputs(
+    source: &Source<'_>,
+) -> Option<Result<(u32, cadmpeg_ir::design::ids::ParameterId), &'static str>> {
+    let placement = crate::design::decode::placement_construction::work_planes::unique_placement(
+        source.scope,
+        source.read.index.placements,
+    )?;
+    if placement.fields.ref_type.value != PATH_REF_TYPE {
+        return None;
+    }
+    Some((|| {
+        const TABLE: &str = "its reference table is not the PathDistance owner, the placement, one input, and the ExtraOffset owner";
+        if crate::design::decode::placement_construction::checked_solved_frame(placement).is_none()
+        {
+            return Err("its placement has no checked solved frame");
+        }
+        let fields = &placement.fields;
+        let [distance] = fields.values.members.as_slice() else {
+            return Err("its placement names no single PathDistance owner");
+        };
+        if fields.plane_references.count.value != 0
+            || fields
+                .edge_references
+                .as_ref()
+                .is_none_or(|edges| edges.count.value != 0)
+            || [&fields.origin, &fields.x_axis, &fields.z_axis]
+                .into_iter()
+                .any(|reference| !reference.is_null())
+        {
+            return Err("its placement names references that the rule does not read");
+        }
+        if source.scope.work_plane_reference().is_some() {
+            return Err("its frame names a reference record");
+        }
+        extra_offset_zero(source, placement)?;
+        let members = source
+            .scope
+            .reference_members()
+            .values()
+            .copied()
+            .collect::<Vec<u32>>();
+        let [owner, lead, path, extra] = members.as_slice() else {
+            return Err(TABLE);
+        };
+        if u64::from(*lead) != placement.record_index
+            || distance.local_target() != Some(u64::from(*owner))
+            || !source
+                .held("ExtraOffset")
+                .iter()
+                .any(|parameter| source.is_owned_by(parameter, *extra))
+        {
+            return Err(TABLE);
+        }
+        if fields
+            .extra_offset
+            .as_ref()
+            .filter(|named| !named.is_null())
+            .is_some_and(|named| named.local_target() != Some(u64::from(*extra)))
+        {
+            return Err("its extraOffset names no ExtraOffset owner of its reference table");
+        }
+        let distance = source
+            .owner(*owner, &ValueKind::Quantity(Quantity::REAL))
+            .filter(|parameter| {
+                super::pattern::has_role(parameter, "PathDistance")
+                    && evaluated(parameter).is_some_and(|value| (0.0..=1.0).contains(&value))
+            })
+            .map(|parameter| parameter.id.clone())
+            .ok_or("its placement value names no dimensionless PathDistance parameter of the plane with an evaluated value from 0 to 1")?;
+        let stream = design_stream(source)?;
+        if !sole_type(source, &stream, *path)
+            .is_some_and(crate::records::feature::path_features::pipe::is_recipe)
+        {
+            return Err("its input is not a recipe selection with one registered type");
+        }
+        Ok((*path, distance))
+    })())
+}
+
+/// The inputs of a work plane whose placement has `refType` 13, with the
+/// roles of that rule: the plane is `AtParameter` on its path at the
+/// `PathDistance` ratio and `Perpendicular` to the path. `None` for another
+/// `refType` or no unique placement; otherwise why the roles are not stated.
+fn path_rule(source: &mut Source<'_>) -> Option<Result<RuleReading, &'static str>> {
+    let (path, distance) = match path_rule_inputs(source)? {
+        Ok(inputs) => inputs,
+        Err(reason) => return Some(Err(reason)),
+    };
+    let inputs = vec![
+        ConstructionInput {
+            value: Some(ScalarDimension::Ratio(Dimension::Parameter(distance))),
+            ..body::input(
+                source.records([path], "the path of the plane"),
+                Some((Subject::Whole, Relation::AtParameter)),
+            )
+        },
+        body::input(
+            source.records([path], "the path of the plane"),
+            Some((Subject::Whole, Relation::Perpendicular)),
+        ),
+    ];
+    Some(Ok((
+        PATH_REF_TYPE,
+        inputs,
+        Some("the plane states the roles of its input from placement refType 13 for every path: it takes the PathDistance value as a fraction of the arc length of the path from its start and the plane as normal to the path at that point, along the path direction, which DR-1259 keeps open for a path other than one line edge and which the stored frame on a closed circle edge contradicts; it does not resolve the path to check those roles against its solved frame".to_owned()),
+    )))
+}
+
 /// A work plane: the three vertices that construct it, else the inputs of its
 /// placement rule with their roles, else its offset from an unread parent
 /// plane, else the record that its frame refers to, whose part in the
@@ -699,7 +858,7 @@ pub(super) fn plane(source: &mut Source<'_>) -> Option<FeatureOperation> {
         None => {
             let rule = match plane_rule(source) {
                 Some(rule) => Some(rule),
-                None => angle_rule(source),
+                None => angle_rule(source).or_else(|| path_rule(source)),
             };
             let reading = match rule {
                 Some(Ok((_, inputs, unchecked))) => Ok((
@@ -708,18 +867,29 @@ pub(super) fn plane(source: &mut Source<'_>) -> Option<FeatureOperation> {
                 )),
                 Some(Err(reason)) => Err(format!("; its inputs are not stated because {reason}")),
                 None => match plane_offset(source) {
-                    Some(Ok(distance)) => Ok((
-                        Some((F3dLossCode::WorkPlaneOffsetParentUnread,
-                        "the plane states its offset from its parent plane and leaves that parent unread; it takes the documented offset relation, the parent origin plus the distance along the parent normal, for every generation and parent: for a planar-face parent it assumes that a positive offset points along the face's outward normal, and for a sketch-profile parent along the normal of the profile's sketch plane, which DR-1004 keeps open".to_owned())),
-                        vec![ConstructionInput {
-                            value: Some(distance),
-                            ..body::input(
-                                selections::unread(),
-                                Some((Subject::Whole, Relation::Offset)),
-                            )
-                        }],
-                    )),
-                    Some(Err(reason)) => Err(format!("; its offset is not stated because {reason}")),
+                    Some(Ok(distance)) => {
+                        let parent = offset_parent(source, &distance);
+                        let note = if parent.is_some() {
+                            (F3dLossCode::WorkPlaneOffsetParentInferred,
+                             "the plane states its offset from its parent plane and leaves that parent unread; the parent is taken as the plane parallel to the solved plane at the evaluated AlongDistance against its normal, which assumes the documented offset relation, the parent origin plus the distance along the parent normal: for a planar-face parent a positive offset points along the face's outward normal, and for a sketch-profile parent along the normal of the profile's sketch plane, which DR-1004 keeps open".to_owned())
+                        } else {
+                            (F3dLossCode::WorkPlaneOffsetParentUnread,
+                        "the plane states its offset from its parent plane and leaves that parent unread; it takes the documented offset relation, the parent origin plus the distance along the parent normal, for every generation and parent: for a planar-face parent it assumes that a positive offset points along the face's outward normal, and for a sketch-profile parent along the normal of the profile's sketch plane, which DR-1004 keeps open".to_owned())
+                        };
+                        Ok((
+                            Some(note),
+                            vec![ConstructionInput {
+                                value: Some(distance),
+                                ..body::input(
+                                    parent.unwrap_or_else(selections::unread),
+                                    Some((Subject::Whole, Relation::Offset)),
+                                )
+                            }],
+                        ))
+                    }
+                    Some(Err(reason)) => {
+                        Err(format!("; its offset is not stated because {reason}"))
+                    }
                     None => Err(String::new()),
                 },
             };

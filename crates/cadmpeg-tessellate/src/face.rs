@@ -108,6 +108,8 @@ pub struct FaceMesh {
     pub coedges: Vec<CoedgeTrace>,
     /// The largest distance between a boundary sample and the surface.
     pub deviation: f64,
+    /// Refinement stopped before its chord or angle limits were verified.
+    pub refinement_exhausted: bool,
 }
 
 /// A ring of domain nodes from a traced loop, oriented so that the face lies
@@ -271,21 +273,13 @@ pub(crate) fn tessellate_within(
         max_vertices: options.max_vertices,
     };
     let unrefined = mesh.clone();
-    if !carrier.planar() {
-        mesh.seed(&carrier, &limits, true)?;
-    }
-    mesh.refine(&carrier, &limits)?;
-    mesh.flip();
+    let mut refinement_exhausted = mesh.refine(&carrier, &limits, true)?;
     // Triangles stretched along a direction the surface turns out to bend
     // in can fold the mesh over; the face then refines in the surface
     // metric.
     if mesh.stretched() && mesh.folded() {
         mesh = unrefined;
-        if !carrier.planar() {
-            mesh.seed(&carrier, &limits, false)?;
-        }
-        mesh.refine(&carrier, &limits)?;
-        mesh.flip();
+        refinement_exhausted = mesh.refine(&carrier, &limits, false)?;
     }
     // Refinement reads a surface point that the spent budget withholds as
     // one with no error; a mesh it left folded misses its surface.
@@ -298,6 +292,7 @@ pub(crate) fn tessellate_within(
     let mut deviation = 0.0_f64;
     for traced in &traced_loops {
         for coedge in &traced.coedges {
+            refinement_exhausted |= coedge.refinement_exhausted;
             let derived = match options.pcurve_tolerance {
                 Some(tolerance) if !coedge.from_pcurve && !coedge.degenerate => {
                     derive(&sampler, &carrier, coedge, tolerance)?
@@ -320,7 +315,14 @@ pub(crate) fn tessellate_within(
             });
         }
     }
-    Ok(finish(&carrier, mesh, orientation, coedges, deviation))
+    Ok(finish(
+        &carrier,
+        mesh,
+        orientation,
+        coedges,
+        deviation,
+        refinement_exhausted,
+    ))
 }
 
 /// The traced loops of `face` and the regions they bound, with the face on
@@ -529,6 +531,7 @@ fn finish(
     orientation: f64,
     coedges: Vec<CoedgeTrace>,
     deviation: f64,
+    refinement_exhausted: bool,
 ) -> FaceMesh {
     let smallest = DEGENERATE_AREA_RATIO * carrier.size * carrier.size;
     let mut triangles = Vec::new();
@@ -577,6 +580,7 @@ fn finish(
         triangles,
         coedges,
         deviation,
+        refinement_exhausted,
     }
 }
 
