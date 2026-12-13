@@ -131,6 +131,31 @@ pub(crate) fn classify(name: &str) -> ContainerRole {
     }
 }
 
+/// Payloads with no reader after the directory scan. A display scene and
+/// its cached triangle buffers share the OGS folder.
+fn scan_only(role: ContainerRole, name: &str) -> bool {
+    if !matches!(
+        role,
+        ContainerRole::Preview | ContainerRole::OgsCache | ContainerRole::Other
+    ) {
+        return false;
+    }
+    !matches!(
+        name,
+        "Manifest.json"
+            | "DesignDescription.json"
+            | "ComponentReferenceData.json"
+            | crate::xref::REDIRECTIONS_ENTRY
+    ) && !name.ends_with("/OGS.BlobFolder/OGS/DefaultScene/world")
+        && !name.ends_with(".irondoc")
+        && !name.ends_with("MetaStream.dat")
+        && !name.ends_with("BulkStream.dat")
+        && !is_f3d_name(name)
+        && !std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tsm") || ext.eq_ignore_ascii_case("f2d"))
+}
+
 /// The content classes an entry of `role` can hold.
 fn held_classes(role: ContainerRole) -> &'static [ArenaClass] {
     match role {
@@ -257,9 +282,8 @@ impl F3dContainerKind {
 /// The full result of reading a Fusion ZIP: the entry list plus decoded BREP
 /// facts. Shared by `inspect` and `decode`.
 ///
-/// The `'a` lifetime is the session's root address space: stored entries are
-/// views borrowing the root without copying, and compressed entries are arena-backed views the
-/// platform expander produced, so both live for the decode's duration.
+/// Stored entries borrow the root. A scan can only live as long as the
+/// shortest-lived arena holding its decompressed entries.
 pub(crate) struct ContainerScan<'a> {
     /// Complete source archive retained for byte-exact native replay.
     pub(crate) source_image: &'a [u8],
@@ -791,7 +815,7 @@ pub(crate) fn scan<'a>(
     ctx: &DecodeContext<'a>,
     root: View<'a>,
 ) -> Result<ContainerScan<'a>, CodecError> {
-    scan_in(ctx, root, None, ScanScope::Full)
+    scan_in(ctx, root, None, ScanScope::Full, None, 1)
 }
 
 /// [`scan`] of the F3Z member stored at `path`, whose given-up parts are
@@ -803,7 +827,7 @@ pub(crate) fn scan_member<'a>(
 ) -> Result<ContainerScan<'a>, CodecError> {
     let stream = StreamName::try_from(path.to_owned())
         .map_err(|_| CodecError::malformed("F3Z member path is empty"))?;
-    scan_in(ctx, root, Some(&stream), ScanScope::Full)
+    scan_in(ctx, root, Some(&stream), ScanScope::Full, None, 1)
 }
 
 /// Read only the container members needed by the configuration decoder.
@@ -811,7 +835,7 @@ pub(crate) fn scan_configurations<'a>(
     ctx: &DecodeContext<'a>,
     root: View<'a>,
 ) -> Result<ContainerScan<'a>, CodecError> {
-    scan_in(ctx, root, None, ScanScope::Configurations)
+    scan_in(ctx, root, None, ScanScope::Configurations, None, 1)
 }
 
 fn is_design_segment(segment: &str) -> bool {
@@ -829,14 +853,71 @@ pub(crate) fn scan_for_write<'a>(
     ctx: &DecodeContext<'a>,
     root: View<'a>,
 ) -> Result<ContainerScan<'a>, CodecError> {
-    scan_in(ctx, root, None, ScanScope::Write)
+    scan_in(ctx, root, None, ScanScope::Write, None, 1)
 }
 
-fn scan_in<'a>(
-    ctx: &DecodeContext<'a>,
-    root: View<'a>,
+/// During standalone decode the context owns the binary BREP views.
+/// The shorter design arena owns all other retained entry buffers.
+pub(crate) struct ProjectionBuffers<'design, 'history> {
+    pub(crate) design: &'design DecodeArena,
+    pub(crate) history: &'history DecodeArena,
+    pub(crate) breps: BTreeMap<String, &'history [u8]>,
+}
+
+pub(crate) fn scan_for_projection<'a, 'h: 'a>(
+    ctx: &DecodeContext<'h>,
+    root: View<'h>,
+    buffers: &mut ProjectionBuffers<'a, 'h>,
+) -> Result<ContainerScan<'a>, CodecError> {
+    scan_in(
+        ctx,
+        root,
+        None,
+        ScanScope::Full,
+        Some(buffers),
+        cadmpeg_core::parallelism(),
+    )
+}
+
+fn inspect_brep(buf: &[u8]) -> (Option<KernelFraming>, Sha256Digest) {
+    let kernel = if asm_header::has_asm_magic(buf) {
+        asm_header::parse(buf).map(|header| KernelFraming::Asm {
+            solved_record_limit: asm_header::solved_record_limit_with_header(buf, &header),
+            header,
+        })
+    } else {
+        acis_header::parse(buf).map(KernelFraming::Acis)
+    };
+    let sha = cadmpeg_ir::hash::digest::Sha256Digest::digest(buf);
+
+    (kernel, sha)
+}
+
+fn stored_payload<'a>(
+    source: &'a [u8],
+    file: &cadmpeg_container::EntryRecord,
+) -> Result<View<'a>, CodecError> {
+    let range = file.stored_range()?;
+    usize::try_from(range.start)
+        .ok()
+        .zip(usize::try_from(range.end).ok())
+        .and_then(|(start, end)| View::over_retained(source).child(start, end))
+        .ok_or_else(|| CodecError::malformed("F3D ZIP payload escapes the archive"))
+}
+
+enum Payload<'a> {
+    Discard,
+    Stored(&'a [u8]),
+    Expanded(Box<[u8]>),
+}
+
+fn scan_in<'a, 'h: 'a>(
+    ctx: &DecodeContext<'h>,
+    root: View<'h>,
     stream: Option<&StreamName>,
     scope: ScanScope,
+    mut buffers: Option<&mut ProjectionBuffers<'a, 'h>>,
+    workers: usize,
 ) -> Result<ContainerScan<'a>, CodecError> {
     #[cfg(test)]
     crate::test_support::scan_counts::record(root);
@@ -851,10 +932,44 @@ fn scan_in<'a>(
     let mut entries = Vec::new();
     let mut breps = Vec::new();
     let mut inflated_entries = BTreeMap::new();
+    let mut scanned_names = Vec::new();
     let mut given_up = Vec::new();
     let mut stored_ranges = BTreeMap::new();
 
-    for file in archive.entries() {
+    let files = archive.entries();
+    let workers = if buffers.is_some() && !defer_members {
+        workers
+    } else {
+        1
+    };
+    let mut pending = ctx
+        .fork_each_with(
+            cadmpeg_core::decode::ForkOptions {
+                workers,
+                max_inflight_weight: Some(64 * 1024 * 1024),
+            },
+            files,
+            |file| file.compressed_size,
+            |local, file| {
+                let view = archive.open(local, &file.name).ok()?;
+                let role = classify(&file.name);
+                let framing = matches!(role, ContainerRole::BrepSmbh | ContainerRole::BrepSmb)
+                    .then(|| inspect_brep(view.window()));
+                let payload = if scan_only(role, &file.name) {
+                    Payload::Discard
+                } else if file.compression == cadmpeg_container::ZipCompression::Stored {
+                    Payload::Stored(stored_payload(source_image, file).ok()?.window())
+                } else {
+                    Payload::Expanded(view.window().into())
+                };
+                // The view stays in the fork's arena. Replay its space allocation at
+                // the directory position where the owned payload gets its new view.
+                Some((local.take_trace(), payload, framing))
+            },
+        )
+        .into_iter();
+
+    for file in files {
         let role = classify(&file.name);
         if scope == ScanScope::Configurations
             && !matches!(role, ContainerRole::Manifest | ContainerRole::DesignConfig)
@@ -884,21 +999,76 @@ fn scan_in<'a>(
                 || std::path::Path::new(&name)
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("f2d")));
+        let discard = scope == ScanScope::Full && !defer_members && scan_only(role, &name);
         let checkpoint = ctx.checkpoint();
         let temporary = DecodeArena::new();
-        let opened = ctx.run_part(|| {
-            if deferred {
-                ctx.with_arena(&temporary, |local| {
-                    archive.open(local, &file.name).map(|_| None)
-                })
+        let staged = pending.next().and_then(|fork| {
+            let (trace, payload, framing) = fork.value;
+            if ctx.accept_trace_rebinding(&trace, |_| true) {
+                Some((payload, framing))
             } else {
-                archive.open(ctx, &file.name).map(Some)
+                pending = Vec::new().into_iter();
+                None
             }
-        })?;
+        });
+        let mut framing = None;
+        let opened =
+            if let (Some((payload, facts)), Some(buffers)) = (staged, buffers.as_deref_mut()) {
+                framing = facts;
+                let bytes = match payload {
+                    Payload::Discard => None,
+                    Payload::Stored(bytes) => {
+                        if is_brep {
+                            buffers.breps.insert(name.clone(), bytes);
+                        }
+                        Some(bytes)
+                    }
+                    Payload::Expanded(bytes) if is_brep => {
+                        let stored = buffers.history.alloc(bytes);
+                        buffers.breps.insert(name.clone(), stored);
+                        Some(stored)
+                    }
+                    Payload::Expanded(bytes) => Some(buffers.design.alloc(bytes)),
+                };
+                let view = bytes
+                    .map(|bytes| {
+                        checkpoint.resume(&temporary).register_slice(
+                            View::over_retained(bytes),
+                            cadmpeg_core::decode::ByteRange {
+                                start: 0,
+                                end: u64_from_index(bytes.len()),
+                            },
+                        )
+                    })
+                    .transpose()?;
+                Ok(view)
+            } else {
+                ctx.run_part(|| {
+                    if deferred || discard {
+                        ctx.with_arena(&temporary, |local| {
+                            archive.open(local, &file.name).map(|_| None)
+                        })
+                    } else if let Some(buffers) = buffers.as_deref_mut() {
+                        if is_brep {
+                            let view = archive.open(ctx, &file.name)?;
+                            buffers.breps.insert(name.clone(), view.window());
+                            Ok(Some(view))
+                        } else {
+                            ctx.with_arena(buffers.design, |local| {
+                                archive.open(local, &file.name).map(Some)
+                            })
+                        }
+                    } else {
+                        archive.open(ctx, &file.name).map(Some)
+                    }
+                })?
+            };
         let view = match opened {
             Ok(view) => {
                 if deferred {
                     deferred_members.insert(name.clone(), checkpoint);
+                } else if discard {
+                    scanned_names.push(name.clone());
                 }
                 view
             }
@@ -919,12 +1089,7 @@ fn scan_in<'a>(
                     })
                 ) =>
             {
-                let range = file.stored_range()?;
-                let stored = usize::try_from(range.start)
-                    .ok()
-                    .zip(usize::try_from(range.end).ok())
-                    .and_then(|(start, end)| View::over_retained(source_image).child(start, end))
-                    .ok_or_else(|| CodecError::malformed("F3D ZIP payload escapes the archive"))?;
+                let stored = stored_payload(source_image, file)?;
                 attributes.insert("payload_error".to_owned(), error.to_string());
                 // The source image record keeps every stored byte of the archive.
                 let mut part = Part::new(
@@ -953,17 +1118,8 @@ fn scan_in<'a>(
         };
         let buf = view.map_or(&[][..], |view| view.window());
         if is_brep && view.is_some() {
-            let kernel = if asm_header::has_asm_magic(buf) {
-                asm_header::parse(buf).map(|header| KernelFraming::Asm {
-                    solved_record_limit: asm_header::solved_record_limit_with_header(buf, &header),
-                    header,
-                })
-            } else {
-                acis_header::parse(buf).map(KernelFraming::Acis)
-            };
+            let (kernel, sha) = framing.unwrap_or_else(|| inspect_brep(buf));
             let solved_record_limit = kernel.as_ref().and_then(KernelFraming::solved_record_limit);
-            let sha = cadmpeg_ir::hash::digest::Sha256Digest::digest(buf);
-
             attributes.insert("asm_magic".to_owned(), asm_magic_label(buf));
             if let Some(h) = kernel.as_ref().and_then(KernelFraming::asm_header) {
                 attributes.insert("asm_width".to_owned(), h.width.to_string());
@@ -1074,7 +1230,10 @@ fn scan_in<'a>(
         let matched = F3dDialect::classify_document(top_level_manifest.declared_version());
         let design_asset = manifest::resolve_design_folder(
             &top_level_manifest,
-            inflated_entries.keys().map(String::as_str),
+            inflated_entries
+                .keys()
+                .chain(&scanned_names)
+                .map(String::as_str),
             |name| inflated_entries.get(name).map(|view| view.window()),
         )?;
         manifest_lineage_urn = top_level_manifest.lineage_urn;
@@ -1394,6 +1553,71 @@ fn asm_magic_label(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::is_f3d_name;
+
+    #[test]
+    fn scan_discards_preview_bytes_only_for_readers() {
+        use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodePolicy};
+        let bytes = crate::test_support::zip_fixture::synthetic_f3d(true);
+        let arena = DecodeArena::new();
+        let (ctx, root) =
+            DecodeContext::from_root_bytes(&bytes, &arena, &DecodePolicy::default()).unwrap();
+        let preview = "FusionAssetName[Active]/Previews/thumbnail.png";
+        let scan = super::scan(&ctx, root).unwrap();
+        assert!(scan.lists_entry(preview));
+        assert!(!scan.retains_entry_payload(preview));
+        let write = super::scan_for_write(&ctx, root).unwrap();
+        assert_eq!(write.entry_bytes(preview).unwrap(), b"\x89PNG");
+    }
+
+    #[test]
+    fn projection_scan_preserves_directory_order_and_expansion_refusals() {
+        use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodePolicy};
+        let bytes = crate::test_support::zip_fixture::synthetic_f3d(true);
+        let scan = |workers, total, per_entry| {
+            let mut policy = DecodePolicy::desktop();
+            policy.limits.max_decompressed_bytes_total = total;
+            policy.limits.max_decompressed_bytes_per_expand = per_entry;
+            let history = DecodeArena::new();
+            let design = DecodeArena::new();
+            let (ctx, root) = DecodeContext::from_root_bytes(&bytes, &history, &policy).unwrap();
+            let mut buffers = super::ProjectionBuffers {
+                design: &design,
+                history: &history,
+                breps: std::collections::BTreeMap::default(),
+            };
+            match super::scan_in(
+                &ctx,
+                root,
+                None,
+                super::ScanScope::Full,
+                Some(&mut buffers),
+                workers,
+            ) {
+                Ok(scan) => Ok((
+                    scan.entries,
+                    scan.given_up
+                        .iter()
+                        .map(|part| part.id().clone())
+                        .collect::<Vec<_>>(),
+                    buffers
+                        .breps
+                        .into_iter()
+                        .map(|(name, bytes)| (name, bytes.to_vec()))
+                        .collect::<Vec<_>>(),
+                )),
+                Err(cadmpeg_core::CodecError::ResourceLimit(limit)) => Err(limit),
+                Err(error) => panic!("{error}"),
+            }
+        };
+        let full = scan(1, u64::MAX, u64::MAX).unwrap();
+        assert_eq!(full.2.len(), 2);
+        assert_eq!(scan(4, u64::MAX, u64::MAX), Ok(full));
+        let skipped = scan(1, u64::MAX, 1).unwrap();
+        assert_eq!(skipped.1.len(), 1);
+        assert_eq!(scan(4, u64::MAX, 1), Ok(skipped));
+        let refused = scan(1, 1, u64::MAX).unwrap_err();
+        assert_eq!(scan(4, 1, u64::MAX), Err(refused));
+    }
 
     #[test]
     fn f3d_name_requires_a_nonempty_stem_and_case_insensitive_extension() {

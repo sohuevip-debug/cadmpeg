@@ -1056,9 +1056,7 @@ fn report_design_projection_gaps(
     for error in native
         .asm_histories
         .iter()
-        .flat_map(crate::history_records::AsmHistory::states)
-        .flat_map(|state| &state.records)
-        .filter_map(|record| record.framing_error())
+        .flat_map(crate::history_records::AsmHistory::framing_errors)
     {
         push_loss_vec(
             &mut report.losses,
@@ -1433,33 +1431,6 @@ fn try_decode_text_model(
         }
     }
     Ok(merged)
-}
-
-/// Assemble the complete document result from one decoded model B-rep graph.
-///
-/// Both encodings converge here: the binary candidate loop and the text-stream
-/// decode hand over the merged graph, the facts of the primary carrier, the
-/// resolved body visibilities, and the count of candidates whose decode
-/// produced nothing.
-fn finish_model_decode<'a>(
-    ctx: &DecodeContext<'a>,
-    scan: &ContainerScan<'a>,
-    primary_model_brep: &BrepFacts,
-    brep: Brep,
-    body_visibilities: Vec<crate::records::bodies::BodyVisibility>,
-    undecoded_candidates: usize,
-    session_state: DecodeSessionState,
-) -> Result<AuthoredDecoded, CodecError> {
-    let (session, path) = F3dDecodeSession::from_geometry(
-        ctx,
-        scan,
-        primary_model_brep,
-        brep,
-        body_visibilities,
-        undecoded_candidates,
-        session_state,
-    )?;
-    session.into_result(path)
 }
 
 /// Optional geometry index after a successful B-rep transfer.
@@ -1849,9 +1820,13 @@ impl<'a> F3dDecodeSession<'a> {
     }
 
     /// Decode design graph, products, annotations, and the report.
-    fn into_result(mut self, path: SessionPath) -> Result<AuthoredDecoded, CodecError> {
+    fn into_result(
+        mut self,
+        path: SessionPath,
+        pending: Option<cadmpeg_core::decode::Forked<prereqs::ProductPrereqs>>,
+    ) -> Result<AuthoredDecoded, CodecError> {
         self.admit_model_entities("admit F3D geometry entities")?;
-        let prereqs = self.decode_product_prereqs(&path)?;
+        let prereqs = self.decode_product_prereqs(&path, pending)?;
         self.report
             .losses
             .extend(prereqs.design_parameter_scope_losses.iter().cloned());
@@ -1917,7 +1892,7 @@ impl<'a> F3dDecodeSession<'a> {
         prereqs: &prereqs::ProductPrereqs,
     ) -> Result<DesignState, CodecError> {
         if self.ctx.depth() < DecodeDepth::Design {
-            if self.cuts_design_intent(path, prereqs) {
+            if self.cuts_design_intent(path, prereqs)? {
                 if !self.joints.is_empty() {
                     self.report.source_holds(ArenaClass::Design);
                     self.joints.clear();
@@ -2048,20 +2023,44 @@ impl<'a> F3dDecodeSession<'a> {
         }
     }
 
-    /// Whether a decode below full depth can stop before phase 2; see
-    /// [`cuts_design_intent`].
-    fn cuts_design_intent(&self, path: &FinalizePath, prereqs: &prereqs::ProductPrereqs) -> bool {
-        let bodyless_without_body_source = match path {
-            FinalizePath::Geometry(_) => false,
-            FinalizePath::Bodyless(inputs) => {
-                inputs.mesh_projection.count == 0
-                    && container::design_breps(self.scan).next().is_none()
-                    && container::text_brep_names(self.scan).next().is_none()
-                    && prereqs.design_body_bindings.is_empty()
-                    && prereqs.design_body_members.is_empty()
-            }
+    /// Whether a decode below full depth can stop before phase 2 and still
+    /// agree with the full decode on every model arena.
+    ///
+    /// Phase 2 projects Canvas and Decal images into model assets; a decode
+    /// that stops reads those images alone from the phase-1 scopes. A bodyless
+    /// document without a mesh, BREP stream, or declared body that is not an
+    /// assembly classifies itself by the sketch entities and canvas images
+    /// phase 2 projects. An assembly classifies itself by its external
+    /// references alone. An F3Z member whose archive delivers design decodes
+    /// its design.
+    fn cuts_design_intent(
+        &self,
+        path: &FinalizePath,
+        prereqs: &prereqs::ProductPrereqs,
+    ) -> Result<bool, CodecError> {
+        if matches!(
+            self.report_scope,
+            crate::report::ReportScope::ArchiveMember { design: true, .. }
+        ) {
+            return Ok(false);
+        }
+        let FinalizePath::Bodyless(inputs) = path else {
+            return Ok(true);
         };
-        cuts_design_intent(&self.report_scope, bodyless_without_body_source)
+        let has_body_source = inputs.mesh_projection.count != 0
+            || container::design_breps(self.scan).next().is_some()
+            || container::text_brep_names(self.scan).next().is_some()
+            || !prereqs.design_body_bindings.is_empty()
+            || !prereqs.design_body_members.is_empty();
+        if has_body_source {
+            return Ok(true);
+        }
+        crate::xref::is_assembly(
+            self.ctx,
+            self.scan,
+            prereqs.xref_table(),
+            inputs.model_body_maps_empty,
+        )
     }
 
     /// Add the Canvas and Decal image assets that phase 2 projects into the
@@ -2102,6 +2101,7 @@ impl<'a> F3dDecodeSession<'a> {
     fn decode_product_prereqs(
         &mut self,
         path: &SessionPath,
+        pending: Option<cadmpeg_core::decode::Forked<prereqs::ProductPrereqs>>,
     ) -> Result<prereqs::ProductPrereqs, CodecError> {
         let design_body_bindings = match path {
             SessionPath::Geometry(_) => std::mem::take(&mut self.native.design_body_bindings),
@@ -2114,7 +2114,13 @@ impl<'a> F3dDecodeSession<'a> {
                 )?
             }
         };
-        let mut prereqs = prereqs::decode(self.ctx, self.scan, design_body_bindings)?;
+        let allowance = self.ctx.retained_allowance();
+        let mut prereqs = match pending {
+            Some(fork) if self.ctx.commit_fork(&fork) => fork.value,
+            _ => prereqs::decode(self.ctx, self.scan)?,
+        };
+        prereqs.history_retained_allowance = allowance;
+        prereqs.design_body_bindings = design_body_bindings;
         self.given_up.append(&mut prereqs.given_up);
         Ok(prereqs)
     }
@@ -2637,7 +2643,6 @@ impl<'a> F3dDecodeSession<'a> {
                     None,
                     &self.unknowns,
                 )?;
-                let source_image = preserve_source_image(scan);
                 let mut admitted_entities = self.admitted_entities;
                 return decode_result(
                     ctx,
@@ -2649,7 +2654,6 @@ impl<'a> F3dDecodeSession<'a> {
                         given_up: self.given_up,
                         annotations,
                         unknowns: self.unknowns,
-                        source_image,
                         untyped: self.untyped,
                         source_attributes: self.source_attributes,
                         scope_histories: self.scope_histories,
@@ -2688,7 +2692,6 @@ impl<'a> F3dDecodeSession<'a> {
         *self.ir.native.namespace_mut(cadmpeg_ir::codec_id!("f3d")) = f3d_namespace;
         store_res?;
         let annotations = annotations_res?;
-        let source_image = preserve_source_image(scan);
         let mut admitted_entities = self.admitted_entities;
         decode_result(
             ctx,
@@ -2700,7 +2703,6 @@ impl<'a> F3dDecodeSession<'a> {
                 given_up: self.given_up,
                 annotations,
                 unknowns: self.unknowns,
-                source_image,
                 untyped: self.untyped,
                 source_attributes: self.source_attributes,
                 scope_histories: self.scope_histories,
@@ -2715,157 +2717,209 @@ impl<'a> F3dDecodeSession<'a> {
     }
 }
 
-/// Whether a decode below full depth can stop before phase 2 and still agree
-/// with the full decode on every model arena.
-///
-/// Phase 2 projects Canvas and Decal images into model assets; a decode that
-/// stops reads those images alone from the phase-1 scopes. A bodyless
-/// document without a mesh, BREP stream, or declared body classifies itself
-/// by the sketch entities and canvas images phase 2 projects. An F3Z member
-/// merges into one document with the rest of its archive, so no member decides
-/// the archive's depth alone.
-fn cuts_design_intent(
-    report_scope: &crate::report::ReportScope,
-    bodyless_without_body_source: bool,
-) -> bool {
-    matches!(report_scope, crate::report::ReportScope::Standalone) && !bodyless_without_body_source
-}
-
 pub(crate) fn brep_identity_namespace(entry: &str) -> Option<&str> {
     entry.rsplit('/').next()?.strip_prefix("BREP.")
 }
 
 /// Decode an F3D or F3Z reader.
 pub(crate) fn decode<'a>(ctx: &DecodeContext<'a>, root: View<'a>) -> Result<Decoded, CodecError> {
-    let scan = crate::f3z::observer::scan(ctx, root)?;
-    decode_scanned(ctx, &scan)
+    let design = cadmpeg_core::decode::DecodeArena::new();
+    let history = cadmpeg_core::decode::DecodeArena::new();
+    let mut buffers = container::ProjectionBuffers {
+        design: &design,
+        history: &history,
+        breps: std::collections::BTreeMap::default(),
+    };
+    let scan = crate::f3z::observer::phase(crate::f3z::F3zPhase::Scan, || {
+        ctx.with_arena(&history, |local| {
+            container::scan_for_projection(local, root, &mut buffers)
+        })
+    })?;
+    if matches!(scan.kind, container::F3dContainerKind::MultiDocument { .. }) {
+        return crate::f3z::decode(ctx, &scan);
+    }
+    let decoded = standalone(ctx, &scan)?;
+    let body_tails = projection_tails(ctx, &scan, &decoded);
+    let histories = if ctx.wants(cadmpeg_core::decode::Product::StoredStates) {
+        crate::design_v11::states::HistoryBreps::from_scan(&scan, &buffers.breps)
+    } else {
+        Ok(crate::design_v11::states::HistoryBreps::default())
+    };
+    drop(scan);
+    drop(buffers);
+    drop(design);
+    let mut decoded = project_document(
+        ctx,
+        decoded,
+        body_tails,
+        crate::design_v11::states::HistorySource::Standalone(&histories),
+    )?;
+    drop(histories);
+    drop(history);
+    decoded.retain_image(root.window())?;
+    Ok(decoded.into_decoded())
 }
 
 pub(crate) fn decode_scanned(
     ctx: &DecodeContext<'_>,
     scan: &ContainerScan<'_>,
 ) -> Result<Decoded, CodecError> {
-    match &scan.kind {
-        container::F3dContainerKind::MultiDocument { .. } => crate::f3z::decode(ctx, scan),
-        container::F3dContainerKind::Document { .. } => {
-            let mut decoded =
-                decode_scanned_document(ctx, scan, crate::report::ReportScope::Standalone)?;
-            crate::f3z::merge::bind_standalone_joints(
-                ctx,
-                &mut decoded.ir,
-                &mut decoded.joints,
-                &mut decoded.body.losses,
-            )?;
-            let poses = crate::xref::operation_pose::collect(
-                ctx,
-                scan,
-                &decoded.ir,
-                &mut decoded.body.losses,
-            )?;
-            crate::xref::operation_pose::project(
-                ctx,
-                &mut decoded.ir,
-                &poses,
-                &std::collections::BTreeSet::new(),
-                &mut decoded.body.losses,
-            )?;
-            let has_scene =
-                crate::scene::collect(ctx, scan, &mut decoded.ir, &mut decoded.body.losses)?;
-            if has_scene {
-                let sources = crate::scene::sources(ctx, scan, &decoded.ir)?;
-                crate::scene::bind(
-                    ctx,
-                    &mut decoded.ir,
-                    &sources,
-                    &std::collections::BTreeMap::new(),
-                    &mut decoded.body.losses,
-                )?;
-            }
-            let owned = crate::tree::own_once(
-                ctx,
-                &mut decoded.ir,
-                &mut decoded.joints,
-                &mut decoded.records.design_parameter_scopes,
-                &std::collections::BTreeMap::new(),
-            )?;
-            decoded.body.losses.extend(owned);
-            let root_identity = crate::tree::state_root_definition(ctx, &mut decoded.ir)?;
-            decoded.body.losses.extend(root_identity);
-            crate::design::decode::units::state_document_units(scan, &mut decoded.ir);
-            let depth = decoded.body.transfer.depth();
-            let mut projected = crate::design_v11::Projected::default();
-            let sources = crate::design_v11::Sources {
-                records: &decoded.records,
-                sketches: &decoded.sketches,
-                parameters: &decoded.parameters,
-            };
-            let walk = crate::design_v11::Walk {
-                scan,
-                scope_histories: &decoded.scope_histories,
-                history_owners: &decoded.history_owners,
-                fidelity: &decoded.source_fidelity,
-            };
-            cadmpeg_ir::design::projection::project_layer(
-                ctx,
-                "f3d",
-                &mut decoded.ir,
-                &mut decoded.body.losses,
-                |ir, losses| {
-                    projected = crate::design_v11::project(
-                        ctx,
-                        ir,
-                        depth,
-                        &decoded.joints,
-                        &std::collections::HashMap::new(),
-                        crate::design_v11::Reads {
-                            document: Some(&sources),
-                            walk: Some(&walk),
-                            retain_member_scopes: false,
-                            member_scope_histories: None,
-                        },
-                        losses,
-                    )?;
-                    Ok(())
-                },
-            )?;
-            if projected.states_omitted {
-                decoded
-                    .body
-                    .omit(cadmpeg_core::decode::Product::StoredStates);
-            }
-            geometry_admission::record_projected(
-                &mut decoded.body.coverage,
-                projected.line_endpoints,
-            );
-            refresh_parameter_unit_loss(ctx, &decoded.ir, &mut decoded.body.losses)?;
-            decoded.source_fidelity.attach_native_unknown_records(
-                &mut decoded.ir,
-                "f3d",
-                projected.carried,
-                ctx,
-            )?;
-            crate::design_v11::exactness::annotate(
-                &decoded.ir,
-                &mut decoded.source_fidelity.annotations,
-                projected.marks,
-            )?;
-            decoded.ir.finalize();
-            Ok(decoded.into_decoded())
-        }
+    if matches!(scan.kind, container::F3dContainerKind::MultiDocument { .. }) {
+        return crate::f3z::decode(ctx, scan);
     }
+    let decoded = standalone(ctx, scan)?;
+    let body_tails = projection_tails(ctx, scan, &decoded);
+    let mut decoded = project_document(
+        ctx,
+        decoded,
+        body_tails,
+        crate::design_v11::states::HistorySource::Member(scan),
+    )?;
+    decoded.retain_image(scan.source_image)?;
+    Ok(decoded.into_decoded())
 }
 
-/// Decode one already-scanned F3Z member under archive-owned identity.
+fn standalone(
+    ctx: &DecodeContext<'_>,
+    scan: &ContainerScan<'_>,
+) -> Result<AuthoredDecoded, CodecError> {
+    let mut decoded = decode_scanned_document(ctx, scan, crate::report::ReportScope::Standalone)?;
+    crate::f3z::merge::bind_standalone_joints(
+        ctx,
+        &mut decoded.ir,
+        &mut decoded.joints,
+        &mut decoded.body.losses,
+    )?;
+    let poses =
+        crate::xref::operation_pose::collect(ctx, scan, &decoded.ir, &mut decoded.body.losses)?;
+    crate::xref::operation_pose::project(
+        ctx,
+        &mut decoded.ir,
+        &poses,
+        &std::collections::BTreeSet::new(),
+        &mut decoded.body.losses,
+    )?;
+    let has_scene = crate::scene::collect(ctx, scan, &mut decoded.ir, &mut decoded.body.losses)?;
+    if has_scene {
+        let sources = crate::scene::sources(ctx, scan, &decoded.ir)?;
+        crate::scene::bind(
+            ctx,
+            &mut decoded.ir,
+            &sources,
+            &std::collections::BTreeMap::new(),
+            &mut decoded.body.losses,
+        )?;
+    }
+    let owned = crate::tree::own_once(
+        ctx,
+        &mut decoded.ir,
+        &mut decoded.joints,
+        &mut decoded.records.design_parameter_scopes,
+        &std::collections::BTreeMap::new(),
+    )?;
+    decoded.body.losses.extend(owned);
+    let root_identity = crate::tree::state_root_definition(ctx, &mut decoded.ir)?;
+    decoded.body.losses.extend(root_identity);
+    crate::design::decode::units::state_document_units(scan, &mut decoded.ir);
+    Ok(decoded)
+}
+
+type ProjectionTails =
+    Result<Vec<crate::design::decode::body_reference_tails::TailBodyNodes>, CodecError>;
+
+fn projection_tails(
+    ctx: &DecodeContext<'_>,
+    scan: &ContainerScan<'_>,
+    decoded: &AuthoredDecoded,
+) -> ProjectionTails {
+    if decoded.body.transfer.depth() < DecodeDepth::Design {
+        return Ok(Vec::new());
+    }
+    crate::design::decode::body_reference_tails::decode(ctx, scan).map(|tails| tails.nodes)
+}
+
+fn project_document(
+    ctx: &DecodeContext<'_>,
+    mut decoded: AuthoredDecoded,
+    body_tails: ProjectionTails,
+    histories: crate::design_v11::states::HistorySource<'_>,
+) -> Result<AuthoredDecoded, CodecError> {
+    let depth = decoded.body.transfer.depth();
+    let mut projected = crate::design_v11::Projected::default();
+    let sources = crate::design_v11::Sources {
+        body_tails,
+        records: &decoded.records,
+        sketches: &decoded.sketches,
+        parameters: &decoded.parameters,
+    };
+    let walk = crate::design_v11::Walk {
+        histories,
+        scope_histories: &decoded.scope_histories,
+        history_owners: &decoded.history_owners,
+        fidelity: &decoded.source_fidelity,
+    };
+    cadmpeg_ir::design::projection::project_layer(
+        ctx,
+        "f3d",
+        &mut decoded.ir,
+        &mut decoded.body.losses,
+        |ir, losses| {
+            projected = crate::design_v11::project(
+                ctx,
+                ir,
+                depth,
+                &decoded.joints,
+                &std::collections::HashMap::new(),
+                crate::design_v11::Reads {
+                    document: Some(sources),
+                    walk: Some(&walk),
+                    retain_member_scopes: false,
+                    member_scope_histories: None,
+                },
+                losses,
+            )?;
+            Ok(())
+        },
+    )?;
+    if projected.states_omitted {
+        decoded
+            .body
+            .omit(cadmpeg_core::decode::Product::StoredStates);
+    }
+    geometry_admission::record_projected(&mut decoded.body.coverage, projected.line_endpoints);
+    refresh_parameter_unit_loss(ctx, &decoded.ir, &mut decoded.body.losses)?;
+    decoded.source_fidelity.attach_native_unknown_records(
+        &mut decoded.ir,
+        "f3d",
+        projected.carried,
+        ctx,
+    )?;
+    crate::design_v11::exactness::annotate(
+        &decoded.ir,
+        &mut decoded.source_fidelity.annotations,
+        projected.marks,
+    )?;
+    decoded.ir.finalize();
+    Ok(decoded)
+}
+
+/// Decode one already-scanned F3Z member under archive-owned identity. With
+/// `design`, the member decodes its design intent at every depth.
 pub(crate) fn decode_archive_member<'a>(
     ctx: &DecodeContext<'a>,
     scan: &'a ContainerScan<'a>,
     dialects: &cadmpeg_core::dialect::DialectLayers,
+    design: bool,
 ) -> Result<AuthoredDecoded, CodecError> {
     let mut decoded = decode_scanned_document(
         ctx,
         scan,
-        crate::report::ReportScope::ArchiveMember(dialects.clone()),
+        crate::report::ReportScope::ArchiveMember {
+            layers: dialects.clone(),
+            design,
+        },
     )?;
+    decoded.retain_image(scan.source_image)?;
     decoded.operation_poses =
         crate::xref::operation_pose::collect(ctx, scan, &decoded.ir, &mut decoded.body.losses)?;
     decoded.scene_sources = crate::scene::sources(ctx, scan, &decoded.ir)?;
@@ -2907,7 +2961,6 @@ fn decode_scanned_document<'a>(
             None,
             &unknowns,
         )?;
-        let source_image = preserve_source_image(scan);
         let mut report = crate::report::build_decode_report(
             scan,
             cadmpeg_ir::report::decode::DecodeTransfer::ContainerOnly {},
@@ -2941,7 +2994,6 @@ fn decode_scanned_document<'a>(
                 given_up,
                 annotations,
                 unknowns,
-                source_image,
                 untyped,
                 source_attributes,
                 scope_histories: std::collections::HashMap::new(),
@@ -3001,7 +3053,8 @@ fn decode_scanned_document<'a>(
             qualify_ids,
             only_history_bodies,
         };
-        let streams = selected.decode(ctx, scan, &model_breps, cadmpeg_core::parallelism());
+        let (streams, pending) =
+            selected.decode(ctx, scan, &model_breps, cadmpeg_core::parallelism());
         for (&candidate, stream) in model_breps.iter().zip(streams) {
             let stream = stream?;
             brep_given_up.extend(stream.given_up);
@@ -3018,7 +3071,7 @@ fn decode_scanned_document<'a>(
             }
         }
         if let Some(primary_model_brep) = primary_model_brep {
-            return finish_model_decode(
+            let (session, path) = F3dDecodeSession::from_geometry(
                 ctx,
                 scan,
                 primary_model_brep,
@@ -3031,14 +3084,15 @@ fn decode_scanned_document<'a>(
                     model_selection_losses: model_selection.losses,
                     given_up: brep_given_up,
                 },
-            );
+            )?;
+            return session.into_result(path, pending);
         }
     }
 
     // No binary stream decoded: the model may be carried only in the text
     // encoding.
     if let Some((text_facts, text_brep)) = try_decode_text_model(ctx, scan, &mut brep_given_up)? {
-        return finish_model_decode(
+        let (session, path) = F3dDecodeSession::from_geometry(
             ctx,
             scan,
             &text_facts,
@@ -3051,7 +3105,8 @@ fn decode_scanned_document<'a>(
                 model_selection_losses: model_selection.losses,
                 given_up: brep_given_up,
             },
-        );
+        )?;
+        return session.into_result(path, None);
     }
 
     // Keep the selected physical carrier outcome through metadata projection.
@@ -3066,7 +3121,7 @@ fn decode_scanned_document<'a>(
         },
         &brep_outcome,
     )?;
-    session.into_result(path)
+    session.into_result(path, None)
 }
 
 /// Projected mesh geometry and the Design records that own it.
@@ -3997,6 +4052,7 @@ impl std::fmt::Display for XrefPropertyNote<'_> {
 
 /// A decoded member whose authored source remains available to archive composition.
 pub(crate) struct AuthoredDecoded {
+    untyped: std::collections::BTreeSet<ArenaClass>,
     pub(crate) scene_sources: crate::scene::Sources,
     pub(crate) operation_poses:
         std::collections::BTreeMap<String, crate::xref::operation_pose::OperationPose>,
@@ -4019,6 +4075,16 @@ pub(crate) struct AuthoredDecoded {
 }
 
 impl AuthoredDecoded {
+    fn retain_image(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
+        self.source_fidelity
+            .retain_unknown_records("f3d", [preserve_source_image(bytes)])?;
+        self.source_fidelity.mark_untyped(
+            crate::ids::FILE_SOURCE_IMAGE_ID,
+            std::mem::take(&mut self.untyped),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn into_decoded(mut self) -> Decoded {
         self.ir.source = Some(self.source);
         Decoded {
@@ -4033,7 +4099,6 @@ struct RetainedArtifacts {
     given_up: Vec<cadmpeg_ir::unknown::part::GivenUpPart>,
     annotations: cadmpeg_ir::Annotations,
     unknowns: Vec<UnknownRecord>,
-    source_image: UnknownRecord,
     /// Classes of the content the source image holds that no arena carries.
     untyped: std::collections::BTreeSet<cadmpeg_core::decode::ArenaClass>,
     source_attributes: std::collections::BTreeMap<String, String>,
@@ -4072,7 +4137,6 @@ fn decode_result(
         cadmpeg_ir::hash::digest::Sha256Digest::digest(scan.source_image),
     );
     source_fidelity.attach_native_unknown_records(&mut ir, "f3d", retained.unknowns, ctx)?;
-    source_fidelity.retain_unknown_records("f3d", [retained.source_image])?;
     // `header_losses` reported the losses of the scan's parts.
     commit_parts(
         ctx,
@@ -4086,10 +4150,10 @@ fn decode_result(
         &mut ir,
         &mut source_fidelity,
     )?);
-    if !retained.untyped.is_empty() {
-        source_fidelity.mark_untyped(crate::ids::FILE_SOURCE_IMAGE_ID, retained.untyped)?;
-    }
-    let archive_member = matches!(report_scope, crate::report::ReportScope::ArchiveMember(_));
+    let archive_member = matches!(
+        report_scope,
+        crate::report::ReportScope::ArchiveMember { .. }
+    );
     if archive_member {
         report
             .losses
@@ -4107,6 +4171,7 @@ fn decode_result(
     let mut joints = retained.joints;
     joints.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(AuthoredDecoded {
+        untyped: retained.untyped,
         scene_sources: crate::scene::Sources::new(),
         operation_poses: std::collections::BTreeMap::new(),
         ir,
@@ -4212,11 +4277,11 @@ fn file_definition(
     }
 }
 
-pub(crate) fn preserve_source_image(scan: &ContainerScan) -> UnknownRecord {
+pub(crate) fn preserve_source_image(bytes: &[u8]) -> UnknownRecord {
     UnknownRecord::retained(
         crate::ids::file_source_image_id(),
         0,
-        scan.source_image.to_vec(),
+        bytes.to_vec(),
         Vec::new(),
     )
 }
@@ -4617,16 +4682,27 @@ impl SelectedBreps {
         scan: &'a ContainerScan<'a>,
         breps: &'a [&'a BrepFacts],
         workers: usize,
-    ) -> impl Iterator<Item = Result<ModelStream, CodecError>> + 'a {
-        let prefix = ctx.fork_prefix(workers, breps, |local, candidate| {
-            self.stream(local, scan, candidate).ok()
-        });
+    ) -> (
+        impl Iterator<Item = Result<ModelStream, CodecError>> + 'a,
+        Option<cadmpeg_core::decode::Forked<prereqs::ProductPrereqs>>,
+    ) {
+        let (forks, pending) = ctx.fork_each_beside(
+            workers,
+            breps,
+            |local, candidate| self.stream(local, scan, candidate).ok(),
+            Some(|local: &DecodeContext<'_>| prereqs::decode(local, scan).ok()),
+        );
+        let prefix = forks
+            .into_iter()
+            .map_while(|fork| ctx.commit_fork(&fork).then_some(fork.value))
+            .collect::<Vec<_>>();
         let remaining = &breps[prefix.len()..];
-        prefix.into_iter().map(Ok).chain(
+        let streams = prefix.into_iter().map(Ok).chain(
             remaining
                 .iter()
                 .map(move |candidate| self.stream(ctx, scan, candidate)),
-        )
+        );
+        (streams, if remaining.is_empty() { pending } else { None })
     }
 
     /// Keep the selection and identity charges in the same transaction as framing.
