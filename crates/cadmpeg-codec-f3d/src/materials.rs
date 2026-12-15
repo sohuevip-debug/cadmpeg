@@ -23,7 +23,8 @@ use cadmpeg_core::decode::{bounded_len, ArenaClass, DecodeContext, View};
 use cadmpeg_core::CodecError;
 use cadmpeg_ir::appearance::{Appearance, AppearanceBinding, AppearanceTarget};
 use cadmpeg_ir::ids::{AppearanceId, BodyId};
-use cadmpeg_ir::scalar::FiniteReal;
+use cadmpeg_ir::physics::{MassProperties, PhysicalMaterial, PhysicsTarget};
+use cadmpeg_ir::scalar::{FiniteReal, PositiveReal};
 use cadmpeg_ir::topology::Color;
 use cadmpeg_protein::appearance::{
     is_physical_schema, neutral_property_name, texture_asset, TextureAssetResult,
@@ -739,6 +740,11 @@ pub(crate) struct DecodedMaterials {
     /// Protein entries and records the decode leaves out, given up as
     /// parts.
     pub(crate) given_up: Vec<GivenUpPart>,
+    /// Physical materials referenced by bound model bodies.
+    pub(crate) physical_materials: Vec<PhysicalMaterial>,
+    /// Per-body mass properties linking bound model bodies to their physical
+    /// materials.
+    pub(crate) mass_properties: Vec<MassProperties>,
     /// Losses charged while joining appearances to topology.
     pub(crate) losses: Vec<LossNote>,
 }
@@ -756,117 +762,219 @@ pub(crate) fn decode<'a>(
     decode_with_body_bindings(ctx, scan, &[])
 }
 
-/// Decode appearance assets and resolve body bindings through the ordered,
-/// blob-qualified Design body-map pairs, closing the design-entity join
-/// backbone in [spec §3.2](https://github.com/cadmpeg/cadmpeg/blob/main/docs/formats/f3d.md#32-materials).
-pub(crate) fn decode_with_body_bindings<'a>(
+/// Decoded `.protein` appearance assets and ACT/face lookup tables, ready to
+/// join against design assignments and body bindings.
+#[derive(Default)]
+pub(crate) struct DecodedMaterialAssets {
+    pub(crate) appearances: Vec<Appearance>,
+    phys_defs: BTreeMap<String, DecodedPhysicalMaterial>,
+    untyped_distance_properties: usize,
+    given_up: Vec<GivenUpPart>,
+    act_channels: std::collections::HashMap<u64, BTreeMap<String, String>>,
+    face_assignments: Vec<FaceAppearanceAssignment>,
+}
+
+struct DecodedProteinEntry {
+    appearances: Vec<Appearance>,
+    phys_defs: Vec<DecodedPhysicalMaterial>,
+    untyped_distance_properties: usize,
+    given_up: Vec<GivenUpPart>,
+}
+
+fn decode_protein_entry<'a>(
     ctx: &DecodeContext<'a>,
     scan: &ContainerScan<'a>,
-    body_bindings: &[DesignBodyBinding],
-) -> Result<DecodedMaterials, CodecError> {
-    let mut out = Vec::new();
+    entry: &cadmpeg_core::ContainerEntry,
+) -> Result<DecodedProteinEntry, CodecError> {
     let mut given_up = Vec::new();
+    let mut phys_defs = Vec::new();
     let mut untyped_distance_properties = 0usize;
-    for entry in scan
+    let source = scan.protein_source(ctx, &entry.name);
+    let (source, instance_name, record_frames) = match source.and_then(|source| {
+        Ok(instance_records(ctx, &source)?.map(|(name, frames)| (source, name, frames)))
+    }) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return Ok(DecodedProteinEntry {
+                appearances: Vec::new(),
+                phys_defs,
+                untyped_distance_properties,
+                given_up,
+            });
+        }
+        Err(error) => {
+            let cause = Cause::Unreadable.of(&error);
+            given_up.extend(scan.give_up_entry(ctx, &entry.name, cause, error)?);
+            return Ok(DecodedProteinEntry {
+                appearances: Vec::new(),
+                phys_defs,
+                untyped_distance_properties,
+                given_up,
+            });
+        }
+    };
+    let (catalog, descriptions) = definition_catalog_with_descriptions(ctx, &source)?;
+    let mut appearances = if let Some(outcome) = source.schema_records(ctx, &record_frames)? {
+        let stream = scan.entry_stream(&format!("{}/{instance_name}", entry.name))?;
+        for rejected in &outcome.rejected {
+            let frame = usize::try_from(rejected.ordinal)
+                .ok()
+                .and_then(|ordinal| record_frames.get(ordinal))
+                .ok_or_else(|| {
+                    CodecError::malformed("Protein rejected record names no record frame")
+                })?;
+            // The fixed source-less layouts read some records the schema
+            // path rejects; those records stay in the document.
+            if decode_fixed_record(frame.bytes())?.is_some() {
+                continue;
+            }
+            let part = Part::at(
+                "f3d",
+                PROTEIN_RECORD_PART,
+                u64_from_index(frame.logical_offset()),
+                frame.bytes(),
+                [ArenaClass::Model],
+            )
+            .in_stream(stream.clone());
+            given_up.push(ctx.give_up_part(
+                part,
+                Cause::Undecoded,
+                crate::design::decode::record::give_up_error(
+                    Cause::Undecoded,
+                    format_args!(
+                        "Protein record {} rejected: {}",
+                        rejected.ordinal, rejected.detail
+                    ),
+                ),
+            )?);
+        }
+        let records = outcome.records;
+        let (mut decoded, untyped_count) = appearances_from_schema_records(ctx, &records)?;
+        untyped_distance_properties = untyped_distance_properties
+            .checked_add(untyped_count)
+            .ok_or_else(|| {
+                CodecError::Malformed("untyped material distance count overflows".into())
+            })?;
+        phys_defs.extend(physical_materials_from_schema_records(
+            &records,
+            &descriptions,
+        ));
+        let decoded_ids = decoded
+            .iter()
+            .map(|appearance| appearance.id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let mut fixed = decode_fixed_logical_records(&record_frames)?;
+        fixed.retain(|appearance| !decoded_ids.contains(appearance.id.as_str()));
+        for appearance in &fixed {
+            if let Some(phys) = physical_material_from_appearance(appearance) {
+                phys_defs.push(phys);
+            }
+        }
+        decoded.append(&mut fixed);
+        decoded
+    } else {
+        let fixed = decode_fixed_logical_records(&record_frames)?;
+        for appearance in &fixed {
+            if let Some(phys) = physical_material_from_appearance(appearance) {
+                phys_defs.push(phys);
+            }
+        }
+        fixed
+    };
+    let mut definitions = std::collections::HashMap::<&str, Vec<_>>::new();
+    for ((asset_id, schema), category) in &catalog {
+        definitions
+            .entry(asset_id.as_str())
+            .or_default()
+            .push((schema, category));
+    }
+    for appearance in &mut appearances {
+        if let Some(name) = appearance.name.as_deref() {
+            let mut matches = definitions
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|(schema, _)| {
+                    appearance
+                        .schema
+                        .as_ref()
+                        .is_none_or(|expected| expected == *schema)
+                });
+            if let Some((schema, category)) = matches.next() {
+                if matches.next().is_none() {
+                    appearance.schema = Some((*schema).clone());
+                    appearance.category = (category.as_deref()).map(std::borrow::ToOwned::to_owned);
+                }
+            }
+        }
+    }
+    Ok(DecodedProteinEntry {
+        appearances,
+        phys_defs,
+        untyped_distance_properties,
+        given_up,
+    })
+}
+
+/// Decode `.protein` assets, ACT channels, and per-face appearance assignments
+/// concurrently across Protein entries.
+pub(crate) fn decode_assets<'a>(
+    ctx: &DecodeContext<'a>,
+    scan: &ContainerScan<'a>,
+) -> Result<DecodedMaterialAssets, CodecError> {
+    let protein_entries = scan
         .entries
         .iter()
         .filter(|entry| scan.is_design_asset_entry(entry, ContainerRole::ProteinAssets))
-    {
-        let source = scan.protein_source(ctx, &entry.name);
-        let (source, instance_name, record_frames) = match source.and_then(|source| {
-            Ok(instance_records(ctx, &source)?.map(|(name, frames)| (source, name, frames)))
-        }) {
-            Ok(Some(found)) => found,
-            Ok(None) => continue,
-            Err(error) => {
-                let cause = Cause::Unreadable.of(&error);
-                given_up.extend(scan.give_up_entry(ctx, &entry.name, cause, error)?);
-                continue;
-            }
-        };
-        let catalog = definition_catalog(ctx, &source)?;
-        let mut appearances = if let Some(outcome) = source.schema_records(ctx, &record_frames)? {
-            let stream = scan.entry_stream(&format!("{}/{instance_name}", entry.name))?;
-            for rejected in &outcome.rejected {
-                let frame = usize::try_from(rejected.ordinal)
-                    .ok()
-                    .and_then(|ordinal| record_frames.get(ordinal))
-                    .ok_or_else(|| {
-                        CodecError::malformed("Protein rejected record names no record frame")
-                    })?;
-                // The fixed source-less layouts read some records the schema
-                // path rejects; those records stay in the document.
-                if decode_fixed_record(frame.bytes())?.is_some() {
-                    continue;
-                }
-                let part = Part::at(
-                    "f3d",
-                    PROTEIN_RECORD_PART,
-                    u64_from_index(frame.logical_offset()),
-                    frame.bytes(),
-                    [ArenaClass::Model],
-                )
-                .in_stream(stream.clone());
-                given_up.push(ctx.give_up_part(
-                    part,
-                    Cause::Undecoded,
-                    crate::design::decode::record::give_up_error(
-                        Cause::Undecoded,
-                        format_args!(
-                            "Protein record {} rejected: {}",
-                            rejected.ordinal, rejected.detail
-                        ),
-                    ),
-                )?);
-            }
-            let records = outcome.records;
-            let (mut decoded, untyped_count) = appearances_from_schema_records(ctx, &records)?;
-            untyped_distance_properties = untyped_distance_properties
-                .checked_add(untyped_count)
-                .ok_or_else(|| {
-                    CodecError::Malformed("untyped material distance count overflows".into())
-                })?;
-            let decoded_ids = decoded
-                .iter()
-                .map(|appearance| appearance.id.as_str())
-                .collect::<std::collections::HashSet<_>>();
-            let mut fixed = decode_fixed_logical_records(&record_frames)?;
-            fixed.retain(|appearance| !decoded_ids.contains(appearance.id.as_str()));
-            decoded.append(&mut fixed);
-            decoded
-        } else {
-            decode_fixed_logical_records(&record_frames)?
-        };
-        let mut definitions = std::collections::HashMap::<&str, Vec<_>>::new();
-        for ((asset_id, schema), category) in &catalog {
-            definitions
-                .entry(asset_id.as_str())
-                .or_default()
-                .push((schema, category));
-        }
-        for appearance in &mut appearances {
-            if let Some(name) = appearance.name.as_deref() {
-                let mut matches =
-                    definitions
-                        .get(name)
-                        .into_iter()
-                        .flatten()
-                        .filter(|(schema, _)| {
-                            appearance
-                                .schema
-                                .as_ref()
-                                .is_none_or(|expected| expected == *schema)
-                        });
-                if let Some((schema, category)) = matches.next() {
-                    if matches.next().is_none() {
-                        appearance.schema = Some((*schema).clone());
-                        appearance.category =
-                            (category.as_deref()).map(std::borrow::ToOwned::to_owned);
+        .collect::<Vec<_>>();
+    let workers = cadmpeg_core::parallelism();
+    let ((act_channels, face_assignments), decoded_entries) = crate::scoped::join(
+        workers > 1,
+        || {
+            (
+                decode_act_channels(scan),
+                decode_face_appearance_assignments(scan),
+            )
+        },
+        || {
+            let mut out = Vec::with_capacity(protein_entries.len());
+            let mut done = 0usize;
+            if workers > 1 && protein_entries.len() > 1 {
+                let forks = ctx.fork_each(workers, &protein_entries, |local, &entry| {
+                    decode_protein_entry(local, scan, entry).ok()
+                });
+                for fork in forks {
+                    if !ctx.commit_fork(&fork) {
+                        break;
                     }
+                    out.push(fork.value);
+                    done += 1;
                 }
             }
+            for &entry in &protein_entries[done..] {
+                out.push(decode_protein_entry(ctx, scan, entry)?);
+            }
+            Ok::<_, CodecError>(out)
+        },
+    );
+    let decoded_entries = decoded_entries?;
+    let act_channels = act_channels?;
+    let face_assignments = face_assignments?;
+    let mut out = Vec::new();
+    let mut phys_defs = BTreeMap::<String, DecodedPhysicalMaterial>::new();
+    let mut given_up = Vec::new();
+    let mut untyped_distance_properties = 0usize;
+    for mut entry in decoded_entries {
+        untyped_distance_properties = untyped_distance_properties
+            .checked_add(entry.untyped_distance_properties)
+            .ok_or_else(|| {
+                CodecError::Malformed("untyped material distance count overflows".into())
+            })?;
+        for phys in entry.phys_defs {
+            insert_physical_material_def(&mut phys_defs, phys)?;
         }
-        out.append(&mut appearances);
+        given_up.append(&mut entry.given_up);
+        out.append(&mut entry.appearances);
     }
     out.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
     if let Some(pair) = out
@@ -879,12 +987,37 @@ pub(crate) fn decode_with_body_bindings<'a>(
         )));
     }
     out.dedup_by(|a, b| a.id == b.id);
-    let assignments = decode_design_assignments(scan)?;
-    let act_channels = decode_act_channels(scan)?;
-    let mut index = AppearanceIndex::new(&out);
-    for assignment in &assignments {
-        if index.assignment(&out, assignment)?.is_none() {
-            out.push(Appearance {
+    Ok(DecodedMaterialAssets {
+        appearances: out,
+        phys_defs,
+        untyped_distance_properties,
+        given_up,
+        act_channels,
+        face_assignments,
+    })
+}
+
+/// Bind pre-decoded `.protein` assets, ACT channels, and Design assignments
+/// to resolved Design body-map bindings.
+pub(crate) fn bind_with_body_bindings<'a>(
+    ctx: &DecodeContext<'a>,
+    scan: &ContainerScan<'a>,
+    assets: DecodedMaterialAssets,
+    assignments: &[DesignMaterialAssignment],
+    body_bindings: &[DesignBodyBinding],
+) -> Result<DecodedMaterials, CodecError> {
+    let DecodedMaterialAssets {
+        mut appearances,
+        phys_defs,
+        untyped_distance_properties,
+        given_up,
+        act_channels,
+        face_assignments,
+    } = assets;
+    let mut index = AppearanceIndex::new(&appearances);
+    for assignment in assignments {
+        if index.assignment(&appearances, assignment)?.is_none() {
+            appearances.push(Appearance {
                 id: crate::ids::appearance_id(assignment.visual_guid.identity_key()),
                 name: (assignment
                     .visual_preset
@@ -905,17 +1038,17 @@ pub(crate) fn decode_with_body_bindings<'a>(
                 properties: BTreeMap::new(),
                 textures: Vec::new(),
             });
-            let position = out.len() - 1;
-            index.insert(position, &out[position]);
+            let position = appearances.len() - 1;
+            index.insert(position, &appearances[position]);
         }
     }
     let mut first_assignments = std::collections::HashMap::new();
-    for assignment in &assignments {
+    for assignment in assignments {
         first_assignments
             .entry(assignment.visual_guid.to_ascii_lowercase())
             .or_insert(assignment);
     }
-    for appearance in &mut out {
+    for appearance in &mut appearances {
         if let Some(assignment) = appearance
             .visual_guid
             .as_deref()
@@ -929,11 +1062,14 @@ pub(crate) fn decode_with_body_bindings<'a>(
             .map(std::borrow::ToOwned::to_owned);
         }
     }
-    let mut bindings = bind_bodies(&out, &assignments, &act_channels, body_bindings)?;
+    let mut bindings = bind_bodies(&appearances, assignments, &act_channels, body_bindings)?;
     let body_overrides = decode_body_appearance_overrides(ctx, scan, body_bindings)?;
+    let mut losses = Vec::new();
+    let (physical_materials, mass_properties) =
+        resolve_body_physical_materials(scan, body_bindings, &phys_defs, &mut losses)?;
     let mut overrides = Vec::with_capacity(body_overrides.len());
     for over in &body_overrides {
-        let Some(appearance) = index.visual_token(&out, &over.visual_guid, None)? else {
+        let Some(appearance) = index.visual_token(&appearances, &over.visual_guid, None)? else {
             continue;
         };
         // The override is assumed to take precedence over the body's material
@@ -960,20 +1096,33 @@ pub(crate) fn decode_with_body_bindings<'a>(
             native_ref: None,
         });
     }
-    let mut losses = Vec::new();
     bind_body_overrides(&mut bindings, &mut BTreeSet::new(), &mut losses, overrides);
-    let face_assignments = decode_face_appearance_assignments(scan)?;
     let has_topology_assignments =
         !assignments.is_empty() || !body_overrides.is_empty() || !face_assignments.is_empty();
     Ok(DecodedMaterials {
-        appearances: out,
+        appearances,
         bindings,
         face_assignments,
         has_topology_assignments,
         untyped_distance_properties,
         given_up,
+        physical_materials,
+        mass_properties,
         losses,
     })
+}
+
+/// Decode appearance assets and resolve body bindings through the ordered,
+/// blob-qualified Design body-map pairs, closing the design-entity join
+/// backbone in [spec §3.2](https://github.com/cadmpeg/cadmpeg/blob/main/docs/formats/f3d.md#32-materials).
+pub(crate) fn decode_with_body_bindings<'a>(
+    ctx: &DecodeContext<'a>,
+    scan: &ContainerScan<'a>,
+    body_bindings: &[DesignBodyBinding],
+) -> Result<DecodedMaterials, CodecError> {
+    let assets = decode_assets(ctx, scan)?;
+    let assignments = decode_design_assignments(scan)?;
+    bind_with_body_bindings(ctx, scan, assets, &assignments, body_bindings)
 }
 
 fn appearances_from_schema_records(
@@ -1256,13 +1405,15 @@ fn decode_body_appearance_overrides(
         )? {
             if presentation.owner
                 != crate::design::decode::presentation::BodyPresentationOwner::Bare
-                || presentation.browser_node.is_none()
             {
                 continue;
             }
             let Some(material) = presentation.material else {
                 continue;
             };
+            if presentation.browser_node.is_none() && material.rgba.is_none() {
+                continue;
+            }
             appearances.push((presentation.entity_suffix, material.visual_guid));
         }
         for (entity_suffix, visual_guid) in appearances {
@@ -2095,28 +2246,50 @@ fn instance_records<'a>(
     Ok(Some((name, frames)))
 }
 
-fn definition_catalog<'a>(
+type CatalogDescriptionMap = std::collections::HashMap<(String, String), Option<String>>;
+
+fn definition_catalog_with_descriptions<'a>(
     ctx: &DecodeContext<'a>,
     protein: &ProteinArchive<'a>,
-) -> Result<std::collections::HashMap<(String, String), Option<String>>, CodecError> {
+) -> Result<(CatalogDescriptionMap, CatalogDescriptionMap), CodecError> {
     let Some((_, entry)) =
         protein.member_ending(ctx, "AssetData/DefinitionIteratorProperties.bin")?
     else {
-        return Ok(std::collections::HashMap::new());
+        return Ok((
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        ));
     };
     let frames = cadmpeg_protein::framing::record_frames(entry.as_ref())?;
     let mut definitions = std::collections::HashMap::new();
+    let mut descriptions =
+        std::collections::HashMap::<(String, String), Option<Option<String>>>::new();
     for frame in &frames {
-        let definition = decode_definition_catalog_record(frame.bytes())?;
+        let (definition, description) = decode_definition_catalog_entry(frame.bytes())?;
+        let key = (definition.asset_id.clone(), definition.schema.clone());
+        let description = (!description.trim().is_empty()).then(|| description.trim().to_owned());
+        match descriptions.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Some(description));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if slot.get().as_ref() != Some(&description) {
+                    slot.insert(None);
+                }
+            }
+        }
         merge_definition_catalog_record(&mut definitions, definition);
     }
 
     let mut catalog = std::collections::HashMap::new();
-
     for ((asset_id, schema), definition) in definitions {
         catalog.insert((asset_id, schema), definition.category);
     }
-    Ok(catalog)
+    let descriptions = descriptions
+        .into_iter()
+        .map(|(key, value)| (key, value.flatten()))
+        .collect();
+    Ok((catalog, descriptions))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2143,7 +2316,14 @@ fn merge_definition_catalog_record(
     }
 }
 
+#[cfg(test)]
 fn decode_definition_catalog_record(record: &[u8]) -> Result<DefinitionCatalog, CodecError> {
+    decode_definition_catalog_entry(record).map(|(catalog, _)| catalog)
+}
+
+fn decode_definition_catalog_entry(
+    record: &[u8],
+) -> Result<(DefinitionCatalog, String), CodecError> {
     let malformed = malformed_definition_catalog_record;
     if !record.starts_with(RECORD_MARKER) {
         return Err(malformed("marker", 0));
@@ -2179,17 +2359,266 @@ fn decode_definition_catalog_record(record: &[u8]) -> Result<DefinitionCatalog, 
     if version == 3 {
         take_lp_utf8(record, &mut position).ok_or_else(|| malformed("subgroup", position))?;
     }
-    take_lp_utf8(record, &mut position).ok_or_else(|| malformed("description", position))?;
+    let description =
+        take_lp_utf8(record, &mut position).ok_or_else(|| malformed("description", position))?;
     consume_catalog_strings(record, &mut position)?;
     consume_catalog_strings(record, &mut position)?;
     if record[position..].iter().any(|byte| *byte != 0) {
         return Err(malformed("trailing padding", position));
     }
-    Ok(DefinitionCatalog {
-        schema,
-        asset_id,
-        category,
+    Ok((
+        DefinitionCatalog {
+            schema,
+            asset_id,
+            category,
+        },
+        description,
+    ))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DecodedPhysicalMaterial {
+    guid: String,
+    token: String,
+    name: Option<String>,
+    density: Option<PositiveReal>,
+}
+
+const KILOGRAM_PER_CUBIC_METER_UNIT: u32 = 0x11001;
+const KG_PER_M3_TO_KG_PER_MM3: f64 = 1e-9;
+
+fn insert_physical_material_def(
+    defs: &mut BTreeMap<String, DecodedPhysicalMaterial>,
+    material: DecodedPhysicalMaterial,
+) -> Result<(), CodecError> {
+    let key = material.guid.to_ascii_lowercase();
+    match defs.entry(key) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(material);
+        }
+        std::collections::btree_map::Entry::Occupied(slot) if slot.get() == &material => {}
+        std::collections::btree_map::Entry::Occupied(_) => {
+            return Err(CodecError::malformed(format_args!(
+                "F3D physical material asset {} has conflicting payloads",
+                material.guid
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn physical_material_from_appearance(appearance: &Appearance) -> Option<DecodedPhysicalMaterial> {
+    if appearance.schema.as_deref() != Some("PhysMatSchema") {
+        return None;
+    }
+    let guid = appearance.asset_guid.clone()?;
+    let token = appearance.name.clone().unwrap_or_default();
+    let name = (!token.trim().is_empty()).then(|| token.trim().to_owned());
+    Some(DecodedPhysicalMaterial {
+        guid,
+        token,
+        name,
+        density: None,
     })
+}
+
+fn physical_materials_from_schema_records(
+    records: &[cadmpeg_protein::DecodedRecord],
+    descriptions: &CatalogDescriptionMap,
+) -> Vec<DecodedPhysicalMaterial> {
+    let by_guid = records
+        .iter()
+        .map(|record| (record.guid.to_ascii_lowercase(), record))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut out = Vec::new();
+    for record in records
+        .iter()
+        .filter(|record| record.schema == "PhysMatSchema")
+    {
+        let label = record
+            .properties
+            .get("physmat_Label")
+            .and_then(cadmpeg_protein::property::DecodedProperty::value)
+            .and_then(|value| match value {
+                cadmpeg_protein::property::PropertyValue::String(text)
+                    if !text.trim().is_empty() =>
+                {
+                    Some(text.trim().to_owned())
+                }
+                _ => None,
+            });
+        let description = descriptions
+            .get(&(record.base.clone(), "PhysMatSchema".to_owned()))
+            .and_then(|value| value.as_deref())
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let base_name = (!record.base.trim().is_empty()).then(|| record.base.trim().to_owned());
+        let name = label.or(description).or(base_name);
+        let density = physical_density_for_aspects(record, &by_guid);
+        out.push(DecodedPhysicalMaterial {
+            guid: record.guid.clone(),
+            token: record.base.clone(),
+            name,
+            density,
+        });
+    }
+    out
+}
+
+fn physical_density_for_aspects(
+    physmat: &cadmpeg_protein::DecodedRecord,
+    by_guid: &std::collections::HashMap<String, &cadmpeg_protein::DecodedRecord>,
+) -> Option<PositiveReal> {
+    let aspects = physmat.properties.get("physmat_aspects").map_or(
+        &[][..],
+        cadmpeg_protein::property::DecodedProperty::connections,
+    );
+    let read_density = |aspect: &cadmpeg_protein::DecodedRecord, key: &str| match aspect
+        .properties
+        .get(key)?
+        .value()?
+    {
+        cadmpeg_protein::property::PropertyValue::UnitFloat { unit, value }
+            if *unit == KILOGRAM_PER_CUBIC_METER_UNIT =>
+        {
+            PositiveReal::new(value.get() * KG_PER_M3_TO_KG_PER_MM3)
+        }
+        _ => None,
+    };
+    aspects
+        .iter()
+        .filter_map(|guid| by_guid.get(&guid.to_ascii_lowercase()).copied())
+        .filter(|aspect| aspect.schema.starts_with("Structural"))
+        .find_map(|aspect| read_density(aspect, "structural_Density"))
+        .or_else(|| {
+            aspects
+                .iter()
+                .filter_map(|guid| by_guid.get(&guid.to_ascii_lowercase()).copied())
+                .filter(|aspect| aspect.schema.starts_with("Thermal"))
+                .find_map(|aspect| read_density(aspect, "thermal_Density"))
+        })
+}
+
+fn resolve_body_physical_materials(
+    scan: &ContainerScan,
+    body_bindings: &[DesignBodyBinding],
+    phys_defs: &BTreeMap<String, DecodedPhysicalMaterial>,
+    losses: &mut Vec<LossNote>,
+) -> Result<(Vec<PhysicalMaterial>, Vec<MassProperties>), CodecError> {
+    let mut materials_by_id =
+        BTreeMap::<cadmpeg_ir::ids::PhysicalMaterialId, PhysicalMaterial>::new();
+    let mut mass_by_body = BTreeMap::<BodyId, MassProperties>::new();
+    for entry in scan
+        .entries
+        .iter()
+        .filter(|entry| scan.is_design_stream(entry, ContainerRole::Bulkstream))
+    {
+        let bytes = scan.entry_bytes(&entry.name)?;
+        let Some(metadata) =
+            crate::design::decode::meta::metadata_for_bulk_stream(scan, &entry.name)?
+        else {
+            continue;
+        };
+        let body_map = crate::design::decode::body::body_bindings(bytes, &metadata)?;
+        for presentation in crate::design::decode::presentation::scan_body_presentations(
+            scan,
+            &entry.name,
+            bytes,
+            &metadata,
+        )? {
+            let Some(material) = presentation.material else {
+                continue;
+            };
+            let owner_kind = match &presentation.owner {
+                crate::design::decode::presentation::BodyPresentationOwner::Named { .. } => {
+                    "material assignment"
+                }
+                crate::design::decode::presentation::BodyPresentationOwner::Bare => {
+                    if presentation.browser_node.is_none() && material.rgba.is_none() {
+                        continue;
+                    }
+                    "browser body appearance"
+                }
+            };
+            let Some(map_pair) =
+                unique_body_map_pair(&body_map, presentation.entity_suffix, owner_kind)?
+            else {
+                losses.push(F3dLossCode::BodyPresentationOwnerUnresolved.note(format!(
+                    "Body-presentation owner entity suffix {} in {}:{} resolves to no body-map entry; appearance, physical material, and display name stay unbound.",
+                    presentation.entity_suffix, entry.name, presentation.byte_offset
+                )));
+                continue;
+            };
+            let owner_id = match &presentation.owner {
+                crate::design::decode::presentation::BodyPresentationOwner::Named { .. } => {
+                    crate::ids::native_scoped_id(
+                        &entry.name,
+                        "material-assignment",
+                        presentation.byte_offset,
+                    )
+                }
+                crate::design::decode::presentation::BodyPresentationOwner::Bare => {
+                    crate::ids::native_design_body_binding_id(&entry.name, map_pair.asm_key_offset)
+                }
+            };
+            let Some(body) = resolved_body_for_map_pair(
+                body_bindings,
+                &owner_id,
+                map_pair.asm_key,
+                u64_from_index(map_pair.asm_key_offset),
+                presentation.entity_suffix,
+                u64_from_index(map_pair.entity_suffix_offset()),
+            )?
+            else {
+                losses.push(F3dLossCode::BodyPresentationOwnerUnresolved.note(format!(
+                    "Body-presentation owner {owner_id} (ASM body key {}) resolves to no active model body; its native record stays retained and its appearance, physical material, and display name stay unbound.",
+                    map_pair.asm_key
+                )));
+                continue;
+            };
+            let phys_def = match material.physical_guid.as_deref() {
+                Some(guid) => phys_defs.get(&guid.to_ascii_lowercase()),
+                None => {
+                    let mut matches = phys_defs
+                        .values()
+                        .filter(|def| def.token == material.physical_token);
+                    match (matches.next(), matches.next()) {
+                        (Some(only), None) => Some(only),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(phys_def) = phys_def else {
+                continue;
+            };
+            let material_id = crate::ids::physical_material_id(appearance_key(&phys_def.guid)?);
+            materials_by_id
+                .entry(material_id.clone())
+                .or_insert_with(|| PhysicalMaterial {
+                    id: material_id.clone(),
+                    name: phys_def.name.clone(),
+                    density: phys_def.density,
+                    static_friction: None,
+                    dynamic_friction: None,
+                    restitution: None,
+                });
+            let mass_id = crate::ids::body_mass_properties_id(&body);
+            mass_by_body
+                .entry(body.clone())
+                .or_insert_with(|| MassProperties {
+                    id: mass_id,
+                    target: PhysicsTarget::Body { body }.into(),
+                    mass: None,
+                    density: phys_def.density,
+                    center_of_mass: None,
+                    inertia: None,
+                    material: Some(material_id),
+                });
+        }
+    }
+    let mut mass_properties = mass_by_body.into_values().collect::<Vec<_>>();
+    mass_properties.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok((materials_by_id.into_values().collect(), mass_properties))
 }
 
 fn malformed_definition_catalog_record(_field: &str, _position: usize) -> CodecError {
