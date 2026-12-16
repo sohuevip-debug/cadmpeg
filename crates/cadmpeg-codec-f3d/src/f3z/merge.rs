@@ -7,7 +7,7 @@ use cadmpeg_ir::annotations::{AnnotationBuilder, StreamHandle};
 use cadmpeg_ir::document::{EntityRewrite, Model};
 use cadmpeg_ir::hash::digest::Sha256Digest;
 use cadmpeg_ir::ids::UnknownId;
-use cadmpeg_ir::schema::rewrite::typed::{IdentityMap, TextReplacements};
+use cadmpeg_ir::schema::rewrite::typed::{IdentityMap, RewriteIdentities, TextReplacements};
 use cadmpeg_ir::SourceFidelity;
 use cadmpeg_ir::{Native, NativeRecord};
 use serde::de::DeserializeOwned;
@@ -18,8 +18,9 @@ mod hidden;
 use super::archive::ClassifiedMember;
 use super::{F3zDecodedMember, F3zSession};
 use crate::container::ContainerScan;
+use crate::decode::joint_descent::{rebind_joint_descent, JointRebind};
 use crate::loss::F3dLossCode;
-use crate::records::feature::scope_joint::{JointForm, OperandContainer, ScopeJoint};
+use crate::records::feature::scope_joint::{OperandContainer, ScopeJoint};
 use crate::records::xref::XrefReference;
 use crate::xref::{self, XrefTable};
 
@@ -293,7 +294,7 @@ impl MergeSession<'_, '_> {
             },
             &mut pose_index,
         )?;
-        crate::xref::operation_pose::project_in_members(
+        crate::xref_compose::operation_pose::project_in_members(
             self.ctx,
             parent_ir,
             &self.operation_poses,
@@ -323,7 +324,7 @@ impl MergeSession<'_, '_> {
             },
             &mut pose_index,
         )?;
-        crate::xref::operation_pose::project_in_members(
+        crate::xref_compose::operation_pose::project_in_members(
             self.ctx,
             parent_ir,
             &self.operation_poses,
@@ -421,7 +422,7 @@ impl MergeSession<'_, '_> {
                         self.ctx,
                         &reference.relative_path,
                         cadmpeg_ir::unknown::part::Cause::Undecoded,
-                        crate::design::decode::record::give_up_error(
+                        crate::loss::give_up_error(
                             cadmpeg_ir::unknown::part::Cause::Undecoded,
                             "F3Z member is not an F3D document",
                         ),
@@ -531,9 +532,13 @@ impl MergeSession<'_, '_> {
                     occurrence: &occurrence,
                 };
                 let occurrence_start = parent_ir.model.occurrences.len();
-                parent_ir
-                    .geometry
-                    .extend_rewritten(component_ir.geometry, &mut scope)?;
+                extend_topology_parallel(
+                    self.ctx,
+                    &mut parent_ir.geometry,
+                    component_ir.geometry,
+                    &native_text,
+                    &|id| rescope(id, &occurrence),
+                )?;
                 parent_ir
                     .model
                     .extend_rewritten(component_ir.model, &mut scope)?;
@@ -728,7 +733,7 @@ impl MergeSession<'_, '_> {
                 self.ctx,
                 path,
                 cadmpeg_ir::unknown::part::Cause::Undecoded,
-                crate::design::decode::record::give_up_error(
+                crate::loss::give_up_error(
                     cadmpeg_ir::unknown::part::Cause::Undecoded,
                     "F3Z member is not an F3D document",
                 ),
@@ -825,9 +830,13 @@ impl MergeSession<'_, '_> {
             occurrence: &occurrence,
         };
         let occurrence_start = parent_ir.model.occurrences.len();
-        parent_ir
-            .geometry
-            .extend_rewritten(component_ir.geometry, &mut scope)?;
+        extend_topology_parallel(
+            self.ctx,
+            &mut parent_ir.geometry,
+            component_ir.geometry,
+            &native_text,
+            &|id| rescope(id, &occurrence),
+        )?;
         parent_ir
             .model
             .extend_rewritten(component_ir.model, &mut scope)?;
@@ -977,7 +986,7 @@ fn omit_unbound_member_joints(
         }
         !unresolved
     });
-    omit_unbound_motion_links(joints, &mut omitted, losses);
+    crate::decode::joint_descent::omit_unbound_motion_links(joints, &mut omitted, losses);
     for joint in joints {
         joint.refused |= bound
             .get(&joint.scope)
@@ -1063,545 +1072,6 @@ fn bound_joints(
         .into_iter()
         .map(|(scope, joint)| (scope.to_owned(), joint.id.clone()))
         .collect()
-}
-
-/// Which joints of a document `rebind_joint_descent` rewrites.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JointRebind {
-    /// Every joint: complete scopes by their full occurrence path, others by
-    /// their leading descent keys.
-    All,
-    /// Only joints of complete scopes, which bind after decode. A standalone
-    /// document has no merged members, so other joints keep their operands.
-    CompleteScopes,
-}
-
-pub(crate) fn bind_standalone_joints(
-    ctx: &DecodeContext<'_>,
-    ir: &mut cadmpeg_ir::CadIr,
-    joints: &mut Vec<ScopeJoint>,
-    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
-) -> Result<(), CodecError> {
-    rebind_joint_descent(
-        ctx,
-        ir,
-        joints,
-        &std::collections::BTreeMap::new(),
-        &std::collections::BTreeMap::new(),
-        JointRebind::CompleteScopes,
-        losses,
-    )
-}
-
-fn rebind_joint_descent(
-    ctx: &DecodeContext<'_>,
-    ir: &mut cadmpeg_ir::CadIr,
-    joints: &mut Vec<ScopeJoint>,
-    member_roots: &std::collections::BTreeMap<
-        cadmpeg_ir::ids::OccurrenceId,
-        cadmpeg_ir::ids::OccurrenceId,
-    >,
-    linked_assets: &std::collections::BTreeMap<cadmpeg_ir::ids::OccurrenceId, String>,
-    mode: JointRebind,
-    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
-) -> Result<(), CodecError> {
-    use crate::records::feature::assembly_features::DesignComponentOccurrence;
-
-    if joints.is_empty() {
-        return Ok(());
-    }
-    let Some(namespace) = ir.native.namespace("f3d") else {
-        return Ok(());
-    };
-    let carriers = namespace
-        .arena_iter_as_for_decode::<DesignComponentOccurrence>(ctx, "design_component_occurrences")
-        .map(|carrier| {
-            carrier.map(|carrier| (carrier.id, carrier.occurrence_guid.as_str().to_owned()))
-        })
-        .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
-    let references = namespace
-        .arena_iter_as_for_decode::<XrefReference>(ctx, "xref_references")
-        .collect::<Result<Vec<_>, _>>()?;
-    let external = references
-        .iter()
-        .filter_map(|reference| {
-            let source = reference.placement_source.as_ref()?;
-            let guid = source.occurrence_guid.as_ref()?;
-            Some((reference.id.clone(), guid.as_str().to_owned()))
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut insertion_keys = external.clone();
-    let types = namespace
-        .arena_iter_as_for_decode::<crate::records::entity_header::SegmentType>(ctx, "design_types")
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut complete_scopes = CompleteJointScopes::new(&types);
-    for scope in namespace
-        .arena_iter_as_for_decode::<crate::records::feature::scope::DesignParameterScope>(
-            ctx,
-            "design_parameter_scopes",
-        )
-    {
-        let scope = scope?;
-        if let Some(construction) = scope.component_insert_construction() {
-            if let (Some(key), Some(stream)) = (
-                &construction.occurrence_key,
-                crate::ids::native_stream(&scope.id),
-            ) {
-                insertion_keys.insert(scope.id.clone(), key.value.as_str().to_owned());
-                if let Some(reference) =
-                    crate::xref::component_insert_reference(&references, stream, construction)
-                {
-                    insertion_keys.insert(reference.id.clone(), key.value.as_str().to_owned());
-                }
-            }
-        }
-        complete_scopes.add(scope);
-    }
-    let children = joint_children(
-        &ir.model.product_definitions,
-        &ir.model.occurrences,
-        &carriers,
-        member_roots,
-        None,
-    );
-    let complete_children = joint_children(
-        &ir.model.product_definitions,
-        &ir.model.occurrences,
-        &external,
-        member_roots,
-        Some(children.clone()),
-    );
-    let root_keys = ir
-        .model
-        .occurrences
-        .iter()
-        .filter_map(|occurrence| {
-            let native = occurrence.native_ref.as_ref()?.as_str();
-            let key = insertion_keys
-                .get(native)
-                .or_else(|| carriers.get(native))?;
-            Some((occurrence.id.clone(), key.to_ascii_lowercase()))
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    for joint in joints.iter_mut() {
-        let binding_prefix = format!("joint {}: linked assembly member", joint.id);
-        losses.retain(|note| {
-            note.code != F3dLossCode::AssemblyLinkedMemberUnjoined.kind()
-                || !note.message.contains(&binding_prefix)
-        });
-        for connector in &mut joint.connectors {
-            bind_linked_operand(
-                &mut connector.operand,
-                joint.id.as_str(),
-                linked_assets,
-                &root_keys,
-                &complete_children,
-                losses,
-            );
-        }
-    }
-    rebind_joints(
-        &mut JointRows {
-            occurrences: &ir.model.occurrences,
-            joints,
-        },
-        &children,
-        &complete_children,
-        &complete_scopes.ids,
-        mode,
-        losses,
-    );
-    Ok(())
-}
-
-fn bind_linked_operand(
-    operand: &mut crate::records::feature::scope_joint::Operand,
-    joint: &str,
-    assets: &std::collections::BTreeMap<cadmpeg_ir::ids::OccurrenceId, String>,
-    root_keys: &std::collections::BTreeMap<cadmpeg_ir::ids::OccurrenceId, String>,
-    children: &JointChildren<'_>,
-    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
-) {
-    let OperandContainer::External {
-        document: Some(document),
-    } = &operand.container
-    else {
-        return;
-    };
-    let keyed = assets.iter().any(|(root, asset)| {
-        asset.eq_ignore_ascii_case(document.as_str()) && root_keys.contains_key(root)
-    });
-    let mut candidates = std::collections::BTreeSet::new();
-    for (root, asset) in assets {
-        if !asset.eq_ignore_ascii_case(document.as_str()) {
-            continue;
-        }
-        if keyed
-            && !root_keys
-                .get(root)
-                .is_some_and(|key| key.eq_ignore_ascii_case(&operand.object))
-        {
-            continue;
-        }
-        let mut selected = root;
-        let mut complete = true;
-        for key in &operand.subelements {
-            match children.get(&(selected.clone(), key.to_ascii_lowercase())) {
-                Some(Some(child)) => selected = child,
-                _ => {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        if complete {
-            candidates.insert(selected.clone());
-        }
-    }
-    if candidates.len() == 1 {
-        if let Some(occurrence) = candidates.into_iter().next() {
-            operand.container = OperandContainer::Occurrence {
-                occurrence,
-                occurrence_path: Vec::new(),
-            };
-            operand.subelements.clear();
-        }
-    } else {
-        losses.push(F3dLossCode::AssemblyLinkedMemberUnjoined.note(
-            format!("joint {joint}: linked assembly member has no unique source occurrence under a decoded insertion; its asset and occurrence keys stay unjoined"),
-        ));
-    }
-}
-
-/// The scopes whose joints bind after decode.
-struct CompleteJointScopes<'t> {
-    types: &'t [crate::records::entity_header::SegmentType],
-    types_by_stream:
-        std::collections::HashMap<String, std::collections::HashMap<u64, (&'t str, u32)>>,
-    ids: std::collections::BTreeSet<String>,
-}
-
-impl<'t> CompleteJointScopes<'t> {
-    fn new(types: &'t [crate::records::entity_header::SegmentType]) -> Self {
-        Self {
-            types,
-            types_by_stream: std::collections::HashMap::new(),
-            ids: std::collections::BTreeSet::new(),
-        }
-    }
-
-    fn add(&mut self, scope: crate::records::feature::scope::DesignParameterScope) {
-        let Some(stream) = crate::ids::native_stream(&scope.id) else {
-            return;
-        };
-        let types = self.types;
-        let stream_types = self
-            .types_by_stream
-            .entry(stream.to_owned())
-            .or_insert_with(|| {
-                stream
-                    .strip_prefix("f3d:")
-                    .and_then(crate::ids::decode_identity_key_component)
-                    .map(|entry| crate::design::decode::meta::stream_types_by_entity(types, &entry))
-                    .unwrap_or_default()
-            });
-        if crate::design::decode::scopes::assembly_v3::joint_binds_after_merge(&scope, stream_types)
-        {
-            self.ids.insert(scope.id);
-        }
-    }
-}
-
-/// Map each `(parent, lowercased key)` to the child occurrence whose native
-/// record `keys` names, through every member root above the parent. A key
-/// shared by two children of one parent maps to `None`.
-fn joint_children<'o>(
-    definitions: &[cadmpeg_ir::products::ProductDefinition],
-    occurrences: &'o [cadmpeg_ir::products::Occurrence],
-    keys: &std::collections::BTreeMap<String, String>,
-    member_roots: &std::collections::BTreeMap<
-        cadmpeg_ir::ids::OccurrenceId,
-        cadmpeg_ir::ids::OccurrenceId,
-    >,
-    base: Option<JointChildren<'o>>,
-) -> JointChildren<'o> {
-    let parents = crate::tree::parent_ids(definitions, occurrences);
-    let mut children = base.unwrap_or_default();
-    for occurrence in occurrences {
-        let Some(key) = occurrence
-            .native_ref
-            .as_ref()
-            .map(cadmpeg_ir::ids::Identity::as_str)
-            .and_then(|id| keys.get(id))
-        else {
-            continue;
-        };
-        let Some(parent) = parents.get(&occurrence.id) else {
-            continue;
-        };
-        let mut parent = parent;
-        for _ in 0..=member_roots.len() {
-            children
-                .entry((parent.clone(), key.to_ascii_lowercase()))
-                .and_modify(|selected| *selected = None)
-                .or_insert(Some(&occurrence.id));
-            let Some(outer) = member_roots.get(parent) else {
-                break;
-            };
-            parent = outer;
-        }
-    }
-    children
-}
-
-/// The rows that joint rebinding reads and rewrites.
-struct JointRows<'a> {
-    occurrences: &'a [cadmpeg_ir::products::Occurrence],
-    joints: &'a mut Vec<ScopeJoint>,
-}
-
-fn rebind_joints(
-    model: &mut JointRows<'_>,
-    children: &JointChildren<'_>,
-    complete_children: &JointChildren<'_>,
-    complete_scopes: &std::collections::BTreeSet<String>,
-    mode: JointRebind,
-    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
-) {
-    let instances = model
-        .occurrences
-        .iter()
-        .map(|occurrence| &occurrence.id)
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut refused = std::collections::BTreeSet::new();
-    for joint in model.joints.iter_mut() {
-        let joint_id = joint.id.clone();
-        if complete_scopes.contains(&joint.scope) {
-            if !retain_complete_joint(joint, complete_children, &instances, mode, losses) {
-                refused.insert(joint_id.clone());
-            }
-            continue;
-        }
-        if mode == JointRebind::CompleteScopes {
-            continue;
-        }
-        for connector in &mut joint.connectors {
-            let operand = &mut connector.operand;
-            // An operand that already names a nested document path is not
-            // rebound: its path is relative to the current container.
-            let OperandContainer::Occurrence {
-                occurrence,
-                occurrence_path,
-            } = &operand.container
-            else {
-                continue;
-            };
-            if !occurrence_path.is_empty() {
-                continue;
-            }
-            let mut selected = occurrence;
-            let mut consumed = 0;
-            let mut ambiguous = false;
-            for key in &operand.subelements {
-                match children.get(&(selected.clone(), key.to_ascii_lowercase())) {
-                    Some(Some(child)) => {
-                        selected = child;
-                        consumed += 1;
-                    }
-                    Some(None) => {
-                        ambiguous = true;
-                        losses.push(F3dLossCode::AssemblyOperandDescentAmbiguous.note(format!(
-                            "joint {joint_id}: operand descent key {key} selects multiple merged child occurrences; the operand is unchanged"
-                        )));
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            if consumed != 0 && !ambiguous {
-                operand.container = OperandContainer::Occurrence {
-                    occurrence: selected.clone(),
-                    occurrence_path: Vec::new(),
-                };
-                operand.subelements.drain(..consumed);
-            }
-        }
-    }
-    model.joints.retain(|joint| !refused.contains(&joint.id));
-    omit_unbound_motion_links(model.joints, &mut refused, losses);
-}
-
-fn omit_unbound_motion_links(
-    joints: &mut Vec<ScopeJoint>,
-    omitted: &mut std::collections::BTreeSet<cadmpeg_ir::products::JointId>,
-    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
-) {
-    if omitted.is_empty() {
-        return;
-    }
-    joints.retain(|joint| {
-        if matches!(
-            &joint.form,
-            JointForm::Gears { joints, .. }
-                if joints.iter().any(|target| omitted.contains(target))
-        ) {
-            omitted.insert(joint.id.clone());
-            losses.push(F3dLossCode::AssemblyJointUnprojected.note(format!(
-                "MotionLink joint {} stays native because a coupled joint was omitted",
-                joint.id
-            )));
-            return false;
-        }
-        true
-    });
-}
-
-type JointChildren<'a> = std::collections::BTreeMap<
-    (cadmpeg_ir::ids::OccurrenceId, String),
-    Option<&'a cadmpeg_ir::ids::OccurrenceId>,
->;
-
-fn retain_complete_joint(
-    joint: &mut ScopeJoint,
-    children: &JointChildren<'_>,
-    instances: &std::collections::BTreeSet<&cadmpeg_ir::ids::OccurrenceId>,
-    mode: JointRebind,
-    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
-) -> bool {
-    let mut descended = joint.clone();
-    if complete_joint_descent(&mut descended, children, instances) {
-        *joint = descended;
-        return true;
-    }
-    if mode == JointRebind::CompleteScopes {
-        let mut nested = joint.clone();
-        if nest_residual_descent(&mut nested, children, instances) {
-            losses.push(F3dLossCode::AssemblyOperandNestedPathRetained.note(format!(
-                "joint {}: the occurrence path continues inside an unmerged inserted document; the remaining keys stay a nested occurrence path",
-                joint.id
-            )));
-            *joint = nested;
-            return true;
-        }
-    }
-    if mode == JointRebind::CompleteScopes || has_qualified_external_operands(joint, instances) {
-        losses.push(F3dLossCode::AssemblyJointSourceBindingAssumed.note(format!(
-            "joint {}: the timeline feature uses the decoded joint with unresolved source operand identities; their document and occurrence bindings are assumed",
-            joint.id
-        )));
-        return true;
-    }
-    losses.push(F3dLossCode::AssemblyOperandDescentUnresolved.note(format!(
-        "joint {}: the complete occurrence path has no unique merged insertion instance; the joint stays native", joint.id
-    )));
-    false
-}
-
-fn has_qualified_external_operands(
-    joint: &ScopeJoint,
-    instances: &std::collections::BTreeSet<&cadmpeg_ir::ids::OccurrenceId>,
-) -> bool {
-    let mut external = false;
-    joint
-        .connectors
-        .iter()
-        .all(|connector| match &connector.operand.container {
-            OperandContainer::Root => true,
-            OperandContainer::Occurrence { occurrence, .. } => instances.contains(occurrence),
-            OperandContainer::External { document } => {
-                external = true;
-                document.is_some()
-            }
-        })
-        && external
-}
-
-/// Descend each occurrence operand through keyed children to an occurrence
-/// that has none, and keep its remaining keys as the nested occurrence path
-/// inside that occurrence's document.
-fn nest_residual_descent(
-    joint: &mut ScopeJoint,
-    children: &JointChildren<'_>,
-    instances: &std::collections::BTreeSet<&cadmpeg_ir::ids::OccurrenceId>,
-) -> bool {
-    for connector in &mut joint.connectors {
-        let operand = &mut connector.operand;
-        let OperandContainer::Occurrence {
-            occurrence,
-            occurrence_path,
-        } = &operand.container
-        else {
-            if !matches!(operand.container, OperandContainer::Root)
-                || !operand.subelements.is_empty()
-            {
-                return false;
-            }
-            continue;
-        };
-        if !instances.contains(occurrence) || !occurrence_path.is_empty() {
-            return false;
-        }
-        let mut selected = occurrence;
-        let mut consumed = 0;
-        for key in &operand.subelements {
-            match children.get(&(selected.clone(), key.to_ascii_lowercase())) {
-                Some(Some(child)) => {
-                    selected = child;
-                    consumed += 1;
-                }
-                Some(None) => return false,
-                None => break,
-            }
-        }
-        if children.keys().any(|(parent, _)| parent == selected) {
-            return false;
-        }
-        operand.container = OperandContainer::Occurrence {
-            occurrence: selected.clone(),
-            occurrence_path: operand.subelements.split_off(consumed),
-        };
-        operand.subelements.clear();
-    }
-    true
-}
-
-fn complete_joint_descent(
-    joint: &mut ScopeJoint,
-    children: &JointChildren<'_>,
-    instances: &std::collections::BTreeSet<&cadmpeg_ir::ids::OccurrenceId>,
-) -> bool {
-    for connector in &mut joint.connectors {
-        let operand = &mut connector.operand;
-        let OperandContainer::Occurrence {
-            occurrence,
-            occurrence_path,
-        } = &operand.container
-        else {
-            if !matches!(operand.container, OperandContainer::Root)
-                || !operand.subelements.is_empty()
-            {
-                return false;
-            }
-            continue;
-        };
-        if !instances.contains(occurrence) || !occurrence_path.is_empty() {
-            return false;
-        }
-        let mut selected = occurrence;
-        for key in &operand.subelements {
-            let Some(Some(child)) = children.get(&(selected.clone(), key.to_ascii_lowercase()))
-            else {
-                return false;
-            };
-            selected = child;
-        }
-        operand.container = OperandContainer::Occurrence {
-            occurrence: selected.clone(),
-            occurrence_path: Vec::new(),
-        };
-        operand.subelements.clear();
-    }
-    true
 }
 
 /// Contained poses of one instance agree to a tenth of a micrometre in
@@ -2886,7 +2356,8 @@ pub(super) fn rescope_record(
     arena: &str,
     scope: &dyn Fn(&str) -> Option<String>,
 ) -> Result<NativeRecord, CodecError> {
-    let mut fields = typed_fields(ctx, record, arena, scope)?;
+    let mut fields = record.fields()?;
+    rescope_typed_fields(ctx, arena, &mut fields, scope)?;
     rescope_native_reference_fields(ctx, arena, &mut fields, scope)?;
     let id = scope(record.id()).unwrap_or_else(|| record.id().to_string());
     NativeRecord::new(
@@ -2896,52 +2367,570 @@ pub(super) fn rescope_record(
     .map_err(CodecError::from)
 }
 
-/// Rewrite typed identity markers before JSON erases their ownership.
-///
-/// Most F3D native records carry source text and numeric stream facts. The
-/// records listed here also carry an IR identity marker inside a structured
-/// field. Going through the typed owner keeps that marker distinct from an
-/// ordinary `String` while the field-specific pass below handles native text
-/// references that have not yet gained a newtype.
-fn typed_fields(
-    ctx: &DecodeContext<'_>,
-    record: &NativeRecord,
-    arena: &str,
+fn scope_typed_identity_value(
+    value: &mut Value,
     scope: &dyn Fn(&str) -> Option<String>,
-) -> Result<Map<String, Value>, CodecError> {
-    macro_rules! typed {
-        ($type:path) => {
-            record.rewrite_fields::<$type, _>(ctx, |id| match scope(id) {
-                Some(rewritten) => Ok(rewritten),
-                None => Ok(id.to_owned()),
-            })?
-        };
+) -> Result<(), CodecError> {
+    let Value::String(text) = value else {
+        return Ok(());
+    };
+    if let Some(rescoped) = scope(text) {
+        cadmpeg_ir::ids::Identity::new(&rescoped).map_err(CodecError::malformed)?;
+        *text = rescoped;
     }
+    Ok(())
+}
 
-    Ok(match arena {
-        "body_visibilities" => typed!(crate::records::bodies::BodyVisibility),
-        "creation_timestamps" => typed!(crate::records::recipes::CreationTimestamp),
-        "design_body_bindings" => typed!(crate::records::bodies::DesignBodyBinding),
+fn scope_typed_identity_array(
+    value: &mut Value,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Value::Array(items) = value else {
+        return Ok(());
+    };
+    for item in items {
+        scope_typed_identity_value(item, scope)?;
+    }
+    Ok(())
+}
+
+fn scope_typed_attribute_target(
+    value: &mut Value,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Value::Object(fields) = value else {
+        return Ok(());
+    };
+    let kind = fields.get("kind").and_then(Value::as_str);
+    match kind {
+        Some("document") => Ok(()),
+        Some("record") => {
+            if let Some(Value::Object(record)) = fields.get_mut("value") {
+                scope_typed_field(record, "id", scope)?;
+            }
+            Ok(())
+        }
+        Some(
+            "body" | "face" | "shell" | "loop" | "coedge" | "edge" | "vertex" | "region"
+            | "surface" | "curve" | "point" | "feature" | "sketch" | "parameter"
+            | "product_definition" | "occurrence" | "pmi" | "drawing" | "configuration"
+            | "tessellation",
+        ) => scope_typed_field(fields, "value", scope),
+        _ => Err(CodecError::malformed(
+            "native attribute target has an invalid kind",
+        )),
+    }
+}
+
+fn scope_typed_field(
+    fields: &mut Map<String, Value>,
+    name: &str,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    if let Some(value) = fields.get_mut(name) {
+        scope_typed_identity_value(value, scope)?;
+    }
+    Ok(())
+}
+
+fn scope_typed_array_field(
+    fields: &mut Map<String, Value>,
+    name: &str,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    if let Some(value) = fields.get_mut(name) {
+        scope_typed_identity_array(value, scope)?;
+    }
+    Ok(())
+}
+
+fn scope_historical_contexts(
+    value: &mut Value,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Value::Array(items) = value else {
+        return Ok(());
+    };
+    for item in items {
+        if let Value::Object(fields) = item {
+            scope_typed_array_field(fields, "result_faces", scope)?;
+            scope_typed_array_field(fields, "preceding_faces", scope)?;
+        }
+    }
+    Ok(())
+}
+
+fn scope_boundary_use_array(
+    value: &mut Value,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Value::Array(uses) = value else {
+        return Ok(());
+    };
+    for boundary_use in uses {
+        if let Value::Object(use_fields) = boundary_use {
+            scope_typed_field(use_fields, "entity", scope)?;
+        }
+    }
+    Ok(())
+}
+
+fn scope_selected_regions(
+    region_fields: &mut Map<String, Value>,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    scope_typed_field(region_fields, "sketch", scope)?;
+    let Some(Value::Array(regions)) = region_fields.get_mut("regions") else {
+        return Ok(());
+    };
+    for region in regions {
+        let Value::Object(fields) = region else {
+            continue;
+        };
+        if let Some(outer) = fields.get_mut("outer") {
+            scope_boundary_use_array(outer, scope)?;
+        }
+        if let Some(Value::Array(holes)) = fields.get_mut("holes") {
+            for hole in holes {
+                scope_boundary_use_array(hole, scope)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scope_recipe_references(
+    fields: &mut Map<String, Value>,
+    key: &str,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Some(Value::Array(references)) = fields.get_mut(key) else {
+        return Ok(());
+    };
+    for reference in references {
+        if let Value::Object(ref_fields) = reference {
+            scope_typed_array_field(ref_fields, "candidate_faces", scope)?;
+            scope_typed_array_field(ref_fields, "candidate_edges", scope)?;
+            scope_typed_array_field(ref_fields, "alternate_selector_faces", scope)?;
+            scope_typed_array_field(ref_fields, "alternate_selector_edges", scope)?;
+        }
+    }
+    Ok(())
+}
+
+fn scope_work_point_input(
+    input: &mut Value,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Some(carrier) = input.as_object_mut().and_then(|f| f.get_mut("carrier")) else {
+        return Ok(());
+    };
+    let Value::Object(carrier_fields) = carrier else {
+        return Ok(());
+    };
+    if carrier_fields.get("kind").and_then(Value::as_str) == Some("vertex_recipe") {
+        if let Some(Value::Object(recipe)) = carrier_fields.get_mut("recipe") {
+            scope_recipe_references(recipe, "recipe_references", scope)?;
+        }
+    }
+    Ok(())
+}
+
+fn scope_work_point_construction(
+    fields: &mut Map<String, Value>,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Some(Value::Object(rule_fields)) = fields.get_mut("rule") else {
+        return Ok(());
+    };
+    if let Some(input) = rule_fields.get_mut("input") {
+        scope_work_point_input(input, scope)?;
+    }
+    if rule_fields.get("kind").and_then(Value::as_str) == Some("native") {
+        if let Some(Value::Array(inputs)) = rule_fields.get_mut("inputs") {
+            for input in inputs {
+                scope_work_point_input(input, scope)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scope_selected_profile(
+    value: &mut Value,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Value::Object(fields) = value else {
+        return Ok(());
+    };
+    let kind = fields
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let Some(held) = fields.get_mut("value") else {
+        return Ok(());
+    };
+    match kind.as_deref() {
+        Some("sketch" | "within_sketch" | "within_spatial_sketch") => {
+            scope_typed_identity_value(held, scope)?;
+        }
+        Some("entities" | "spatial_entities") => {
+            scope_typed_identity_array(held, scope)?;
+        }
+        Some("regions") => {
+            if let Value::Object(region_fields) = held {
+                scope_selected_regions(region_fields, scope)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn scope_form_evidence(
+    value: &mut Value,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let Value::Object(fields) = value else {
+        return Ok(());
+    };
+    scope_typed_array_field(fields, "direct_references", scope)?;
+    if let Some(Value::Array(runs)) = fields.get_mut("reference_runs") {
+        for run in runs {
+            scope_typed_identity_array(run, scope)?;
+        }
+    }
+    if let Some(Value::Array(lists)) = fields.get_mut("lists") {
+        for list in lists {
+            if let Value::Object(list_fields) = list {
+                scope_typed_array_field(list_fields, "source", scope)?;
+                if let Some(Value::Array(members)) = list_fields.get_mut("members") {
+                    for member in members {
+                        if let Value::Object(member_fields) = member {
+                            scope_typed_field(member_fields, "reference", scope)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(positions)) = fields.get_mut("positions") {
+        for position in positions {
+            if let Value::Object(position_fields) = position {
+                scope_typed_array_field(position_fields, "source", scope)?;
+            }
+        }
+    }
+    if let Some(Value::Array(resources)) = fields.get_mut("resources") {
+        for resource in resources {
+            if let Value::Object(resource_fields) = resource {
+                scope_typed_field(resource_fields, "source", scope)?;
+            }
+        }
+    }
+    if let Some(Value::Array(resource_states)) = fields.get_mut("resource_states") {
+        for state in resource_states {
+            if let Some(Value::Object(resource_fields)) =
+                state.as_object_mut().and_then(|f| f.get_mut("resource"))
+            {
+                scope_typed_field(resource_fields, "source", scope)?;
+            }
+        }
+    }
+    if let Some(Value::Array(references)) = fields.get_mut("references") {
+        for reference in references {
+            if let Value::Object(ref_fields) = reference {
+                scope_typed_field(ref_fields, "source", scope)?;
+                if let Some(Value::Object(target)) = ref_fields.get_mut("target") {
+                    if target.get("kind").and_then(Value::as_str) == Some("local") {
+                        scope_typed_field(target, "value", scope)?;
+                    }
+                }
+                if let Some(Value::Object(res)) = ref_fields.get_mut("resource") {
+                    scope_typed_field(res, "source", scope)?;
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(observations)) = fields.get_mut("observations") {
+        for observation in observations {
+            if let Value::Object(obs_fields) = observation {
+                if let Some(Value::Array(paths)) = obs_fields.get_mut("paths") {
+                    for path in paths {
+                        scope_typed_identity_array(path, scope)?;
+                    }
+                }
+                if let Some(Value::Object(binding)) = obs_fields.get_mut("binding") {
+                    let kind = binding
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(Value::Object(val)) = binding.get_mut("value") {
+                        match kind.as_deref() {
+                            Some("decoded") => {
+                                scope_typed_field(val, "cage", scope)?;
+                                if let Some(Value::Object(res)) = val.get_mut("resource") {
+                                    scope_typed_field(res, "source", scope)?;
+                                }
+                            }
+                            Some("undecoded") => {
+                                if let Some(Value::Object(res)) = val.get_mut("resource") {
+                                    scope_typed_field(res, "source", scope)?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(associations)) = fields.get_mut("associations") {
+        for association in associations {
+            if let Value::Object(assoc_fields) = association {
+                scope_typed_field(assoc_fields, "cage", scope)?;
+                if let Some(Value::Object(res)) = assoc_fields.get_mut("resource") {
+                    scope_typed_field(res, "source", scope)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite typed identity markers in-place on decoded record fields.
+fn rescope_typed_fields(
+    ctx: &DecodeContext<'_>,
+    arena: &str,
+    fields: &mut Map<String, Value>,
+    scope: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), CodecError> {
+    let _depth = ctx.enter_nested("walk F3D native typed identity fields")?;
+    match arena {
+        "body_visibilities" | "design_body_bindings" => {
+            scope_typed_field(fields, "body", scope)?;
+        }
+        "creation_timestamps"
+        | "persistent_design_links"
+        | "persistent_subentity_tags"
+        | "sketch_curve_links" => {
+            if let Some(target) = fields.get_mut("target") {
+                scope_typed_attribute_target(target, scope)?;
+            }
+        }
         "design_body_recipe_operands" => {
-            typed!(crate::records::topology::body_recipe::DesignBodyRecipeOperand)
+            if let Some(Value::Array(references)) = fields.get_mut("references") {
+                for reference in references {
+                    if let Value::Object(ref_fields) = reference {
+                        scope_typed_array_field(ref_fields, "candidate_faces", scope)?;
+                        scope_typed_array_field(ref_fields, "preceding_candidate_faces", scope)?;
+                    }
+                }
+            }
         }
         "design_dimension_recipe_records" => {
-            typed!(crate::records::dimensions::DesignDimensionRecipeRecord)
+            scope_recipe_references(fields, "references", scope)?;
         }
         "design_edge_operands" => {
-            typed!(crate::records::topology::edge_identity::DesignEdgeOperand)
+            scope_recipe_references(fields, "recipe_references", scope)?;
+            for name in [
+                "candidate_faces",
+                "result_candidate_faces",
+                "preceding_candidate_faces",
+                "terminal_candidate_faces",
+                "changed_candidate_faces",
+            ] {
+                scope_typed_array_field(fields, name, scope)?;
+            }
+            if let Some(contexts) = fields.get_mut("recipe_reference_contexts") {
+                scope_historical_contexts(contexts, scope)?;
+            }
         }
         "design_edge_treatment_vertex_operands" => {
-            typed!(crate::records::feature::work_geometry::DesignEdgeTreatmentVertexOperand)
+            if let Some(Value::Object(recipe)) = fields.get_mut("recipe") {
+                scope_recipe_references(recipe, "recipe_references", scope)?;
+            }
         }
-        "design_face_operands" => typed!(crate::records::topology::face::DesignFaceOperand),
-        "design_mesh_features" => typed!(crate::records::mesh::DesignMeshFeature),
-        "design_parameter_scopes" => typed!(crate::records::feature::scope::DesignParameterScope),
-        "persistent_design_links" => typed!(crate::records::sketch_links::PersistentDesignLink),
-        "persistent_subentity_tags" => typed!(crate::records::sketch_links::PersistentSubentityTag),
-        "sketch_curve_links" => typed!(crate::records::sketch_links::SketchCurveLink),
-        _ => record.copy_fields(ctx)?,
-    })
+        "design_face_operands" => {
+            scope_recipe_references(fields, "recipe_references", scope)?;
+            for name in [
+                "candidate_faces",
+                "unreferenced_candidate_faces",
+                "alternate_selector_candidate_faces",
+                "preceding_candidate_faces",
+                "changed_candidate_faces",
+            ] {
+                scope_typed_array_field(fields, name, scope)?;
+            }
+            scope_typed_field(fields, "resolved_active_face", scope)?;
+        }
+        "design_parameter_scopes" => {
+            if let Some(Value::Object(placed)) = fields.get_mut("placed_occurrences") {
+                scope_typed_array_field(placed, "occurrences", scope)?;
+            }
+            if let Some(Value::Object(swept)) = fields.get_mut("swept_selection") {
+                if let Some(profile) = swept.get_mut("profile") {
+                    scope_selected_profile(profile, scope)?;
+                }
+            }
+            scope_typed_array_field(fields, "form_cages", scope)?;
+            scope_typed_array_field(fields, "output_bodies", scope)?;
+            if let Some(Value::Array(regions)) = fields.get_mut("profile_regions") {
+                for region in regions {
+                    if let Some(Value::Object(selected)) =
+                        region.as_object_mut().and_then(|f| f.get_mut("selected"))
+                    {
+                        scope_selected_regions(selected, scope)?;
+                    }
+                }
+            }
+            if let Some(Value::Array(profiles)) = fields.get_mut("group_profiles") {
+                for gp in profiles {
+                    if let Some(selected) = gp.as_object_mut().and_then(|f| f.get_mut("selected")) {
+                        scope_selected_profile(selected, scope)?;
+                    }
+                }
+            }
+            if let Some(evidence) = fields.get_mut("form_evidence") {
+                scope_form_evidence(evidence, scope)?;
+            }
+            if let Some(Value::Object(positions)) = fields.get_mut("captured_positions") {
+                if let Some(Value::Array(rows)) = positions.get_mut("rows") {
+                    for row in rows {
+                        if let Value::Object(row_fields) = row {
+                            scope_typed_field(row_fields, "occurrence", scope)?;
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Object(owner)) = fields.get_mut("product_owner") {
+                if owner.get("kind").and_then(Value::as_str) == Some("component") {
+                    scope_typed_field(owner, "value", scope)?;
+                }
+            }
+            if let Some(Value::Object(alignment)) = fields.get_mut("assembly_alignment") {
+                if let Some(Value::Array(carriers)) = alignment.get_mut("legacy_operand_carriers") {
+                    for carrier in carriers.iter_mut() {
+                        if let Some(Value::Object(sel)) =
+                            carrier.as_object_mut().and_then(|f| f.get_mut("selection"))
+                        {
+                            scope_recipe_references(sel, "recipe_references", scope)?;
+                        }
+                    }
+                    if let Some(wp) = carriers
+                        .first_mut()
+                        .and_then(Value::as_object_mut)
+                        .and_then(|f| f.get_mut("construction"))
+                        .and_then(Value::as_object_mut)
+                        .and_then(|f| f.get_mut("value"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        scope_work_point_construction(wp, scope)?;
+                    }
+                }
+            }
+            if let Some(Value::Object(work_plane)) = fields.get_mut("work_plane_construction") {
+                if let Some(Value::Array(inputs)) = work_plane.get_mut("inputs") {
+                    for input in inputs {
+                        if let Value::Object(input_fields) = input {
+                            scope_recipe_references(input_fields, "recipe_references", scope)?;
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Object(work_point)) = fields.get_mut("work_point_construction") {
+                scope_work_point_construction(work_point, scope)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn extend_topology_parallel(
+    ctx: &DecodeContext<'_>,
+    target: &mut cadmpeg_ir::document::Topology,
+    mut source: cadmpeg_ir::document::Topology,
+    native_text: &TextReplacements<'_>,
+    map_fn: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Result<(), CodecError> {
+    let empty_text = TextReplacements::default();
+    let workers = cadmpeg_core::parallelism();
+    macro_rules! rewrite_arena {
+        ($field:ident, $text:expr) => {{
+            let mut items = std::mem::take(&mut source.$field);
+            if !items.is_empty() {
+                if workers > 1 && items.len() >= 64 {
+                    let chunk_size = (items.len() / workers).clamp(32, 2048);
+                    let forks = ctx.fork_each(
+                        workers,
+                        &items.chunks(chunk_size).collect::<Vec<_>>(),
+                        |local, chunk| {
+                            let mut id_map = IdentityMap::new(|id: &str| {
+                                Ok(map_fn(id).unwrap_or_else(|| id.to_owned()))
+                            })
+                            .with_text_replacements($text);
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for item in *chunk {
+                                out.push(item.clone().rewrite_identities(local, &mut id_map).ok()?);
+                            }
+                            id_map.finish().ok()?;
+                            Some(out)
+                        },
+                    );
+                    let mut committed = 0usize;
+                    for fork in forks {
+                        if !ctx.commit_fork(&fork) {
+                            break;
+                        }
+                        committed += fork.value.len();
+                        target.$field.extend(fork.value);
+                    }
+                    if committed < items.len() {
+                        let mut id_map = IdentityMap::new(|id: &str| {
+                            Ok(map_fn(id).unwrap_or_else(|| id.to_owned()))
+                        })
+                        .with_text_replacements($text);
+                        for item in items.drain(committed..) {
+                            target
+                                .$field
+                                .push(item.rewrite_identities(ctx, &mut id_map)?);
+                        }
+                        id_map.finish()?;
+                    }
+                } else {
+                    let mut id_map =
+                        IdentityMap::new(
+                            |id: &str| Ok(map_fn(id).unwrap_or_else(|| id.to_owned())),
+                        )
+                        .with_text_replacements($text);
+                    target.$field.reserve(items.len());
+                    for item in items {
+                        target
+                            .$field
+                            .push(item.rewrite_identities(ctx, &mut id_map)?);
+                    }
+                    id_map.finish()?;
+                }
+            }
+        }};
+    }
+    rewrite_arena!(bodies, &empty_text);
+    rewrite_arena!(regions, &empty_text);
+    rewrite_arena!(shells, &empty_text);
+    rewrite_arena!(faces, &empty_text);
+    rewrite_arena!(loops, &empty_text);
+    rewrite_arena!(coedges, &empty_text);
+    rewrite_arena!(edges, &empty_text);
+    rewrite_arena!(vertices, &empty_text);
+    rewrite_arena!(points, &empty_text);
+    rewrite_arena!(surfaces, &empty_text);
+    rewrite_arena!(curves, &empty_text);
+    rewrite_arena!(subds, native_text);
+    rewrite_arena!(pcurves, &empty_text);
+    rewrite_arena!(procedural_surfaces, native_text);
+    rewrite_arena!(procedural_curves, native_text);
+    Ok(())
 }
 
 /// Rewrite only fields whose owners document an identity relationship.

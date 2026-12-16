@@ -566,11 +566,11 @@ fn boundary_attempts_skip_decided_probes_and_retry_at_the_shared_remainder() {
         let transfers = super::WorkBudget::new(2);
         let mut accepted = Vec::new();
         super::boundary_attempts(
-            &[0, 1, 2, 3],
-            &geometry,
-            &transfers,
+            (&[0, 1, 2, 3], 1),
+            (&geometry, &transfers),
             &mut accepted,
             |results, &i| i != 1 || results.is_empty(),
+            (|_| [None, None], |_, _| false),
             |_, work, transfer, _| Ok((work.charge_by(2), transfer.charge())),
             |results, &i, value| results.push((i, value)),
         )
@@ -581,5 +581,316 @@ fn boundary_attempts_skip_decided_probes_and_retry_at_the_shared_remainder() {
         );
         assert!(geometry.exhausted());
         assert!(transfers.exhausted());
+    });
+}
+
+#[test]
+fn boundary_attempts_rejects_exhausted_forks_and_stops_when_transfers_exhaust() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    crate::test_support::with_decode_context(|ctx| {
+        // 1. A speculative fork whose geometry budget exhausts is rejected and
+        //    re-evaluated serially at the parent remainder.
+        let geometry = super::GeometryWorkBudget::from_context(ctx, 10);
+        let transfers = super::WorkBudget::new(10);
+        let serial_runs = AtomicUsize::new(0);
+        let ctx_addr = std::ptr::from_ref(ctx).addr();
+        let mut results = Vec::new();
+        super::boundary_attempts(
+            (&[0usize, 1], 2),
+            (&geometry, &transfers),
+            &mut results,
+            |_, _| true,
+            (|_| [None, None], |_, _| false),
+            |&task, work, _, _| {
+                if task == 0 {
+                    assert!(work.consume_work(6).is_ok());
+                    return Ok((true, work.remaining()));
+                }
+                if std::ptr::from_ref(work.ctx).addr() != ctx_addr {
+                    // Exhaust the larger wave snapshot (10) while returning Ok.
+                    assert!(work.consume_work(11).is_err());
+                    assert!(work.exhausted());
+                    return Ok((false, 999));
+                }
+                serial_runs.fetch_add(1, Ordering::SeqCst);
+                let rem = work.remaining();
+                let ok = work.consume_work(4).is_ok();
+                Ok((ok, rem))
+            },
+            |results, &task, value| results.push((task, value)),
+        )
+        .unwrap();
+        assert_eq!(results, [(0, (true, 4)), (1, (true, 4))]);
+        assert!(!geometry.exhausted());
+        assert_eq!(geometry.remaining(), 0);
+        if cadmpeg_core::parallelism() > 1 {
+            assert_eq!(serial_runs.load(Ordering::SeqCst), 1);
+        }
+
+        // 2. A speculative fork whose transfer budget exhausts is rejected and
+        //    re-evaluated serially.
+        let geometry = super::GeometryWorkBudget::from_context(ctx, 10);
+        let transfers = super::WorkBudget::new(5);
+        let mut results = Vec::new();
+        super::boundary_attempts(
+            (&[0usize, 1], 2),
+            (&geometry, &transfers),
+            &mut results,
+            |_, _| true,
+            (|_| [None, None], |_, _| false),
+            |&task, work, transfer, _| {
+                if task == 0 {
+                    assert!(transfer.charge_by(3));
+                    return Ok((true, transfer.remaining()));
+                }
+                if std::ptr::from_ref(work.ctx).addr() != ctx_addr {
+                    assert!(!transfer.charge_by(6));
+                    assert!(transfer.exhausted());
+                    return Ok((false, 999));
+                }
+                let rem = transfer.remaining();
+                let ok = transfer.charge_by(2);
+                Ok((ok, rem))
+            },
+            |results, &task, value| results.push((task, value)),
+        )
+        .unwrap();
+        assert_eq!(results, [(0, (true, 2)), (1, (true, 2))]);
+        assert!(!transfers.exhausted());
+        assert_eq!(transfers.remaining(), 0);
+
+        // 3. When the transfer budget is exhausted, `ahead` stops speculating
+        //    so every item runs on the caller context without forking.
+        let geometry = super::GeometryWorkBudget::from_context(ctx, 10);
+        let transfers = super::WorkBudget::new(1);
+        transfers.exhaust();
+        let mut results = Vec::new();
+        super::boundary_attempts(
+            (&[0usize, 1, 2], 4),
+            (&geometry, &transfers),
+            &mut results,
+            |_, _| true,
+            (|_| [None, None], |_, _| false),
+            |&task, work, _, _| {
+                assert_eq!(std::ptr::from_ref(work.ctx).addr(), ctx_addr);
+                Ok(task)
+            },
+            |results, _, value| results.push(value),
+        )
+        .unwrap();
+        assert_eq!(results, [0, 1, 2]);
+    });
+}
+
+#[test]
+fn exact_boundary_pair_matches_serial_refusal_when_geometry_budget_exhausts() {
+    use cadmpeg_ir::geometry::analytic::{CircleCurve, CylinderSurface};
+    use cadmpeg_ir::geometry::{
+        Curve, CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, Surface, SurfaceGeometry,
+    };
+    use cadmpeg_ir::math::{Point3, Vector3};
+    use cadmpeg_ir::scalar::NonNegativeReal;
+
+    let mut ir = CadIr::empty();
+    let curve_id = CurveId::mint("nx:s0:curve#0").unwrap();
+    let proc_id = ProceduralCurveId::mint("nx:s0:intersection#0").unwrap();
+    let cyl_a = SurfaceId::mint("nx:s0:surface#0").unwrap();
+    let cyl_b = SurfaceId::mint("nx:s0:surface#1").unwrap();
+    ir.geometry.curves.push(Curve {
+        id: curve_id.clone(),
+        parameter_range: None,
+        geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+            CircleCurve::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                1.0,
+            )
+            .unwrap(),
+        )),
+        source_object: None,
+    });
+    for id in [&cyl_a, &cyl_b] {
+        ir.geometry.surfaces.push(Surface {
+            id: id.clone(),
+            geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(
+                CylinderSurface::try_new(
+                    Point3::new(0.0, 0.0, 0.0),
+                    Vector3::new(0.0, 0.0, 1.0),
+                    Vector3::new(1.0, 0.0, 0.0),
+                    1.0,
+                )
+                .unwrap(),
+            )),
+            source_object: None,
+        });
+    }
+    let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+    let task = super::ExactBoundary {
+        id: &proc_id,
+        owner: &curve_id,
+        supports: [&cyl_a, &cyl_b],
+        endpoints: [Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+        range: [0.0, std::f64::consts::TAU],
+        tolerance: NonNegativeReal::new(1.0e-5).unwrap(),
+    };
+    crate::test_support::with_decode_context_over(
+        &[],
+        |policy| policy.limits.max_entities = 0,
+        |ctx| {
+            assert!(ctx.charge_entities(1, "fuse").is_err());
+            let geometry = super::GeometryWorkBudget::from_context(ctx, 1);
+            assert!(geometry.consume_work(2).is_err());
+            assert!(geometry.exhausted());
+            let transfers = super::WorkBudget::new(16);
+            let grids = super::BlendGrids::new();
+            let mut local = super::LaneGrids::new(&grids);
+            let result =
+                super::exact_boundary_pair(&index, &task, &geometry, &transfers, &mut local);
+            assert!(
+                matches!(result, Err(cadmpeg_core::CodecError::ResourceLimit(_))),
+                "expected resource refusal on exhausted geometry budget, got {result:?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn exact_boundary_pcurve_uses_trimmed_edge_parameter_range() {
+    use crate::test_support::intersection::intersection_cube;
+    use crate::xt::carrier::geometry_work::GeometryWorkBudget;
+    use crate::xt::carrier::support_uv::CompletionLedger;
+    use crate::xt::emitted::evaluate::{pcurve_uv, surface_point};
+    use cadmpeg_ir::geometry::procedural_curves::ProceduralCurveDefinition;
+    use cadmpeg_ir::geometry::CurveGeometry;
+    use cadmpeg_ir::math::Point3;
+    use cadmpeg_ir::topology::{IncreasingParameterInterval, ParameterInterval};
+    use cadmpeg_ir::AnnotationBuilder;
+
+    // Cube edge[0] runs along x in [0, 1]. Give the intersection chart a
+    // wider context domain [0.0, 3.0] along x while trimming the edge to
+    // [0.5, 1.5], then verify the completed Line pcurves map t=0.5..1.5 onto
+    // the edge vertices rather than mapping the vertices across [0.0, 3.0].
+    let mut ir = intersection_cube(1000.0, 1.0e-5).expect("the intersection fixture");
+    let curve_id = ir.geometry.edges[0].carrier.curve().unwrap().clone();
+    let v_start = ir.geometry.edges[0].start().unwrap().clone();
+    let v_end = ir.geometry.edges[0].end().unwrap().clone();
+    let p_start = ir
+        .geometry
+        .vertices
+        .iter()
+        .find(|v| v.id == v_start)
+        .unwrap()
+        .point
+        .clone();
+    let p_end = ir
+        .geometry
+        .vertices
+        .iter()
+        .find(|v| v.id == v_end)
+        .unwrap()
+        .point
+        .clone();
+    let start_pt = ir
+        .geometry
+        .points
+        .iter()
+        .find(|p| p.id == p_start)
+        .unwrap()
+        .position()
+        .get();
+    let end_pt = ir
+        .geometry
+        .points
+        .iter()
+        .find(|p| p.id == p_end)
+        .unwrap()
+        .position()
+        .get();
+    let wide_start = Point3::new(
+        start_pt.x - 0.5 * (end_pt.x - start_pt.x),
+        start_pt.y - 0.5 * (end_pt.y - start_pt.y),
+        start_pt.z - 0.5 * (end_pt.z - start_pt.z),
+    );
+    let wide_end = Point3::new(
+        end_pt.x + 1.5 * (end_pt.x - start_pt.x),
+        end_pt.y + 1.5 * (end_pt.y - start_pt.y),
+        end_pt.z + 1.5 * (end_pt.z - start_pt.z),
+    );
+    let mid_pt = Point3::new(
+        f64::midpoint(wide_start.x, wide_end.x),
+        f64::midpoint(wide_start.y, wide_end.y),
+        f64::midpoint(wide_start.z, wide_end.z),
+    );
+    let wide_chart = cadmpeg_ir::geometry::nurbs::NurbsCurve::from_lanes(
+        1,
+        vec![0.0, 0.0, 1.5, 3.0, 3.0],
+        vec![wide_start, mid_pt, wide_end],
+        None,
+        false,
+    )
+    .unwrap();
+    let construction = ir.geometry.procedural_curves[0].id.clone();
+    ir.geometry
+        .curves
+        .iter_mut()
+        .find(|c| c.id == curve_id)
+        .unwrap()
+        .geometry = CurveGeometry::Procedural {
+        construction,
+        cache: Some(cadmpeg_ir::geometry::SolvedCurveGeometry::Nurbs(wide_chart)),
+    };
+    ir.geometry.edges[0].set_param_range(Some(ParameterInterval::from(
+        IncreasingParameterInterval::new([0.5, 1.5]).unwrap(),
+    )));
+    ir.geometry.edges[0].tolerance = cadmpeg_ir::scalar::PositiveLength::new(1.0e-5);
+    ir.geometry.procedural_curves[0].edit_definition(|def| match def {
+        ProceduralCurveDefinition::Intersection { context, .. } => {
+            *context = cadmpeg_ir::geometry::intersection_curves::IntcurveSupportContext::try_new(
+                context.sides().clone(),
+                [0.0, 3.0],
+                [Vec::new(), Vec::new(), Vec::new()],
+            )
+            .unwrap();
+            true
+        }
+        _ => false,
+    });
+
+    crate::test_support::with_decode_context(|ctx| {
+        let mut annotations = AnnotationBuilder::new();
+        let ledger = CompletionLedger::default();
+        let transfers = super::WorkBudget::new(1024);
+        let geometry = GeometryWorkBudget::from_context(ctx, 1 << 20);
+        super::complete_exact_boundary_intersection_pcurves_with_budget(
+            &mut ir,
+            &mut annotations,
+            (0, &ledger),
+            &transfers,
+            &geometry,
+        )
+        .unwrap();
+
+        let ProceduralCurveDefinition::Intersection { context, .. } =
+            ir.geometry.procedural_curves[0].definition()
+        else {
+            panic!("expected intersection curve");
+        };
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        for side in context.sides() {
+            let pcurve = side.pcurve.as_ref().expect("completed exact pcurve");
+            let surface = side.surface.as_ref().unwrap();
+            let surf = &index
+                .surfaces(surface.as_str(), cadmpeg_ir::index::StandardIndex)
+                .unwrap()
+                .geometry;
+            for (t, expected) in [(0.5, start_pt), (1.5, end_pt)] {
+                let uv = pcurve_uv(ctx, &pcurve.geometry, t).unwrap().unwrap().get();
+                let point = surface_point(ctx, surf, uv.u, uv.v).unwrap().unwrap().get();
+                let err = Point3::distance(point, expected);
+                assert!(err <= 1.0e-5, "endpoint t={t} off by {err} mm");
+            }
+        }
     });
 }
